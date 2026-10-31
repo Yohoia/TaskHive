@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="540" viewBox="0 0 1200 540"
+     role="img" aria-labelledby="ar-title ar-desc">
+  <title id="ar-title">TaskHive 本地执行架构</title>
+  <desc id="ar-desc">三层结构图：Electron 桌面壳经回环连接本地服务，本地服务派生执行器子进程；执行器调用用户自配模型服务，并在本机 Git 仓库中为每次运行检出独立 worktree。底部为任务闭环：生成计划、人工确认、执行、Diff 审阅、AI 审核、修订与解冲突、再确认、合并完成。</desc>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7"
+            orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#a8a29e"/>
+    </marker>
+  </defs>
+
+  <!-- background -->
+  <rect width="1200" height="540" rx="24" fill="#faf7f2"/>
+  <rect x="1" y="1" width="1198" height="538" rx="23" fill="none" stroke="#e2dbd1" stroke-width="2"/>
+
+  <!-- ===== lane 1: processes ===== -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">
+    <rect x="56" y="24" width="300" height="150" rx="14" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+    <text x="76" y="58" font-size="21" font-weight="700" fill="#1c1917">桌面 · Electron</text>
+    <rect x="76" y="84" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="92" y="92" font-size="18" fill="#57534e">Renderer · Expo Router（/app）</text>
+    <rect x="76" y="110" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="92" y="118" font-size="18" fill="#57534e">preload · 白名单桥接</text>
+    <rect x="76" y="136" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="92" y="144" font-size="18" fill="#57534e">Main · 窗口与系统能力</text>
+
+    <rect x="436" y="24" width="300" height="150" rx="14" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+    <text x="456" y="58" font-size="21" font-weight="700" fill="#1c1917">本地服务 · 127.0.0.1</text>
+    <rect x="456" y="84" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="472" y="92" font-size="18" fill="#57534e">Next.js API · 原版契约</text>
+    <rect x="456" y="110" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="472" y="118" font-size="18" fill="#57534e">SSE 团队事件流</text>
+    <rect x="456" y="136" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="472" y="144" font-size="18" fill="#57534e">SQLite · userData 持久化</text>
+
+    <rect x="816" y="24" width="330" height="150" rx="14" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+    <text x="836" y="58" font-size="21" font-weight="700" fill="#1c1917">执行器 · Node 子进程</text>
+    <rect x="836" y="84" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="852" y="92" font-size="18" fill="#57534e">内嵌 pi 运行时（fork 自服务端）</text>
+    <rect x="836" y="110" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="852" y="118" font-size="18" fill="#57534e">pi-ai / pi-coding-agent</text>
+    <rect x="836" y="136" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="852" y="144" font-size="18" fill="#57534e">规划只读 · 编码工具集</text>
+
+    <line x1="356" y1="99" x2="428" y2="99" stroke="#a8a29e" stroke-width="2" marker-end="url(#arrow)"/>
+    <line x1="736" y1="99" x2="808" y2="99" stroke="#a8a29e" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+
+  <!-- ===== lane 2: disk & model ===== -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">
+    <rect x="56" y="206" width="680" height="144" rx="14" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+    <text x="76" y="240" font-size="21" font-weight="700" fill="#1c1917">本机 Git 仓库 · worktree 蜂房隔离</text>
+    <rect x="76" y="266" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="92" y="274" font-size="18" fill="#57534e">默认分支不动，直到人工确认合并</text>
+    <rect x="76" y="292" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="92" y="300" font-size="18" fill="#57534e">每次运行检出独立 worktree</text>
+    <rect x="76" y="318" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="92" y="326" font-size="18" fill="#57534e">Diff / 快照 / 提交真实落盘</text>
+
+    <!-- worktree hive cells -->
+    <polygon points="470,238 511.6,262 511.6,310 470,334 428.4,310 428.4,262"
+             fill="#ffffff" stroke="#c7cbf9" stroke-width="1.5"/>
+    <text x="470" y="293" text-anchor="middle" font-size="20" fill="#1c1917">规划</text>
+    <polygon points="570,238 611.6,262 611.6,310 570,334 528.4,310 528.4,262"
+             fill="#eef0fe" stroke="#6366f1" stroke-width="1.5"/>
+    <text x="570" y="293" text-anchor="middle" font-size="20" fill="#3730a3">执行</text>
+    <polygon points="670,238 711.6,262 711.6,310 670,334 628.4,310 628.4,262"
+             fill="#ffffff" stroke="#c7cbf9" stroke-width="1.5"/>
+    <text x="670" y="293" text-anchor="middle" font-size="20" fill="#1c1917">审核</text>
+
+    <rect x="776" y="206" width="370" height="144" rx="14" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+    <text x="796" y="240" font-size="21" font-weight="700" fill="#1c1917">模型服务 · 用户自配</text>
+    <rect x="796" y="266" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="812" y="274" font-size="18" fill="#57534e">OpenAI 兼容 / Anthropic / Google…</text>
+    <rect x="796" y="292" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="812" y="300" font-size="18" fill="#57534e">Key 仅内存解密 · 不落盘不进日志</text>
+    <rect x="796" y="318" width="7" height="7" rx="2" fill="#6366f1"/>
+    <text x="812" y="326" font-size="18" fill="#57534e">不接云付费 · 无遥测</text>
+
+    <!-- executor connects down to model + repo -->
+    <path d="M940 174 V198" fill="none" stroke="#a8a29e" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M860 174 V188 H520 V198" fill="none" stroke="#a8a29e" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+
+  <!-- ===== lane 3: task loop ===== -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">
+    <text x="56" y="406" font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+          font-size="17" fill="#78716c">任务闭环 · 每个 Todo 独立运行，人工关口显式确认</text>
+
+    <g font-size="19" text-anchor="middle">
+      <rect x="72" y="424" width="110" height="46" rx="23" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+      <text x="127" y="454" fill="#1c1917">生成计划</text>
+
+      <rect x="206" y="424" width="110" height="46" rx="23" fill="#eef0fe" stroke="#6366f1" stroke-width="1.5"/>
+      <text x="261" y="454" fill="#3730a3">人工确认</text>
+
+      <rect x="340" y="424" width="76" height="46" rx="23" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+      <text x="378" y="454" fill="#1c1917">执行</text>
+
+      <rect x="440" y="424" width="118" height="46" rx="23" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+      <text x="499" y="454" fill="#1c1917">Diff 审阅</text>
+
+      <rect x="582" y="424" width="110" height="46" rx="23" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+      <text x="637" y="454" fill="#1c1917">AI 审核</text>
+
+      <rect x="716" y="424" width="168" height="46" rx="23" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+      <text x="800" y="454" fill="#1c1917">修订 · 解冲突</text>
+
+      <rect x="908" y="424" width="96" height="46" rx="23" fill="#eef0fe" stroke="#6366f1" stroke-width="1.5"/>
+      <text x="956" y="454" fill="#3730a3">再确认</text>
+
+      <rect x="1028" y="424" width="100" height="46" rx="23" fill="#18181b"/>
+      <text x="1078" y="454" fill="#fafaf9">合并 ✓</text>
+    </g>
+
+    <g stroke="#a8a29e" stroke-width="2">
+      <line x1="182" y1="447" x2="200" y2="447" marker-end="url(#arrow)"/>
+      <line x1="316" y1="447" x2="334" y2="447" marker-end="url(#arrow)"/>
+      <line x1="416" y1="447" x2="434" y2="447" marker-end="url(#arrow)"/>
+      <line x1="558" y1="447" x2="576" y2="447" marker-end="url(#arrow)"/>
+      <line x1="692" y1="447" x2="710" y2="447" marker-end="url(#arrow)"/>
+      <line x1="884" y1="447" x2="902" y2="447" marker-end="url(#arrow)"/>
+      <line x1="1004" y1="447" x2="1022" y2="447" marker-end="url(#arrow)"/>
+    </g>
+
+    <text x="56" y="508" font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+          font-size="16" fill="#78716c">靛蓝底 = 人工关口 · AI 审核为独立只读 pi 会话，不改生产文件</text>
+  </g>
+</svg>

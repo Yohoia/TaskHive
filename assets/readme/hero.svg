@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="380" viewBox="0 0 1200 380"
+     role="img" aria-labelledby="th-title th-desc">
+  <title id="th-title">TaskHive — 本地优先的人机协作任务工作区</title>
+  <desc id="th-desc">暖纸色标题区：左侧为 TaskHive 名称、一句话说明与技术栈元信息，右侧为应用工作台线框图（Chief 对话、看板列与 AI 审核卡片）。</desc>
+
+  <defs></defs>
+
+  <!-- background -->
+  <rect width="1200" height="380" rx="24" fill="#faf7f2"/>
+  <rect x="1" y="1" width="1198" height="378" rx="23" fill="none" stroke="#e2dbd1" stroke-width="2"/>
+
+  <!-- ===== left: identity ===== -->
+  <g id="identity" transform="translate(56 44)">
+    <!-- app mark: dark rounded square + cream check (the app's own favicon) -->
+    <rect width="44" height="44" rx="11" fill="#18181b"/>
+    <path d="M13 24l7 7 14-15" fill="none" stroke="#faf7f2" stroke-width="3.5"
+          stroke-linecap="round" stroke-linejoin="round"/>
+
+    <text x="60" y="22" font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+          font-size="18" letter-spacing="2" fill="#78716c">LOCAL-FIRST · HUMAN + AGENT WORKSPACE</text>
+
+    <text x="0" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="68" font-weight="700" fill="#1c1917">TaskHive</text>
+
+    <!-- study-project chip -->
+    <rect x="328" y="74" width="256" height="32" rx="16" fill="#f2ede6" stroke="#cec6bb" stroke-width="1.5"/>
+    <text x="456" y="95" text-anchor="middle"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="17" fill="#57534e">本地复刻 Todos · 个人学习</text>
+
+    <text x="0" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="21" fill="#57534e">以 todo 为单位的人机协作工作区 —— 本地 Electron 应用，</text>
+    <text x="0" y="196" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="21" fill="#57534e">本地服务与数据、自带模型 Key，无需账号与订阅。</text>
+
+    <!-- tech metadata chips -->
+    <g id="meta-chips" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="17">
+      <rect x="0" y="246" width="118" height="34" rx="17" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+      <text x="59" y="268" text-anchor="middle" fill="#57534e">Electron 44</text>
+      <rect x="130" y="246" width="172" height="34" rx="17" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+      <text x="216" y="268" text-anchor="middle" fill="#57534e">React 19 · Expo 57</text>
+      <rect x="314" y="246" width="112" height="34" rx="17" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+      <text x="370" y="268" text-anchor="middle" fill="#57534e">pi runtime</text>
+      <rect x="438" y="246" width="82" height="34" rx="17" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+      <text x="479" y="268" text-anchor="middle" fill="#57534e">SQLite</text>
+      <rect x="532" y="246" width="106" height="34" rx="17" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+      <text x="585" y="268" text-anchor="middle" fill="#57534e">Node ≥ 24</text>
+    </g>
+  </g>
+
+  <!-- ===== right: workspace wireframe (real layout of the app) ===== -->
+  <g id="workspace-proof">
+    <!-- window -->
+    <rect x="700" y="40" width="444" height="300" rx="14" fill="#fdfaf6" stroke="#cec6bb" stroke-width="1.5"/>
+    <path d="M714 40h416a14 14 0 0 1 14 14v20H700V54a14 14 0 0 1 14-14z" fill="#f2ede6"/>
+    <text x="922" y="62" text-anchor="middle"
+          font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+          font-size="16" fill="#78716c">TaskHive · 本地版</text>
+
+    <!-- sidebar -->
+    <rect x="712" y="86" width="48" height="242" rx="8" fill="#f2ede6"/>
+    <g>
+      <rect x="724" y="100" width="11" height="11" rx="3" fill="#6366f1"/>
+      <rect x="724" y="124" width="11" height="11" rx="3" fill="#d6cfc4"/>
+      <rect x="724" y="148" width="11" height="11" rx="3" fill="#d6cfc4"/>
+      <rect x="724" y="172" width="11" height="11" rx="3" fill="#d6cfc4"/>
+      <rect x="724" y="196" width="11" height="11" rx="3" fill="#d6cfc4"/>
+      <circle cx="736" cy="310" r="9" fill="#6366f1"/>
+    </g>
+
+    <!-- chief chat panel -->
+    <g id="chat">
+      <text x="772" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+            font-size="18" font-weight="600" fill="#1c1917">Chief 对话</text>
+      <!-- user bubble -->
+      <rect x="824" y="118" width="126" height="30" rx="9" fill="#eef0fe"/>
+      <text x="887" y="138" text-anchor="middle"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+            font-size="18" fill="#3730a3">补充键盘导航</text>
+      <!-- assistant reply -->
+      <rect x="772" y="162" width="16" height="16" rx="4" fill="#18181b"/>
+      <rect x="796" y="166" width="146" height="6" rx="3" fill="#e2dbd1"/>
+      <rect x="796" y="180" width="110" height="6" rx="3" fill="#e2dbd1"/>
+      <rect x="796" y="196" width="12" height="6" rx="3" fill="#6366f1"/>
+      <!-- human gate meta -->
+      <text x="861" y="228" text-anchor="middle"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+            font-size="16" fill="#a8a29e">Local User 确认了方案</text>
+      <!-- AI review card -->
+      <rect x="772" y="242" width="178" height="44" rx="10" fill="#ffffff" stroke="#e2dbd1" stroke-width="1.5"/>
+      <text x="784" y="264" font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+            font-size="16" fill="#4338ca">AI 审核 · E2E reviewer</text>
+      <rect x="784" y="272" width="120" height="5" rx="2.5" fill="#eee7db"/>
+      <!-- composer -->
+      <rect x="772" y="296" width="178" height="26" rx="9" fill="#ffffff" stroke="#e2dbd1" stroke-width="1.5"/>
+      <rect x="784" y="306" width="64" height="6" rx="3" fill="#d6cfc4"/>
+      <circle cx="936" cy="309" r="8" fill="#6366f1"/>
+      <path d="M932 309l3 3 5-6" fill="none" stroke="#faf7f2" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+
+    <!-- kanban -->
+    <g id="kanban">
+      <text x="962" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+            font-size="18" fill="#57534e">待开始 3</text>
+      <rect x="962" y="116" width="82" height="42" rx="8" fill="#ffffff" stroke="#e2dbd1" stroke-width="1.5"/>
+      <rect x="972" y="128" width="56" height="5" rx="2.5" fill="#d6cfc4"/>
+      <rect x="972" y="141" width="34" height="4" rx="2" fill="#eee7db"/>
+      <rect x="962" y="166" width="82" height="42" rx="8" fill="#ffffff" stroke="#e2dbd1" stroke-width="1.5"/>
+      <rect x="972" y="178" width="56" height="5" rx="2.5" fill="#d6cfc4"/>
+      <rect x="972" y="191" width="34" height="4" rx="2" fill="#eee7db"/>
+      <rect x="962" y="216" width="82" height="42" rx="8" fill="#ffffff" stroke="#e2dbd1" stroke-width="1.5"/>
+      <rect x="972" y="228" width="56" height="5" rx="2.5" fill="#d6cfc4"/>
+      <rect x="972" y="241" width="34" height="4" rx="2" fill="#eee7db"/>
+
+      <text x="1054" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+            font-size="18" fill="#57534e">执行中 1</text>
+      <rect x="1050" y="116" width="82" height="56" rx="8" fill="#ffffff" stroke="#c7cbf9" stroke-width="1.5"/>
+      <rect x="1050" y="116" width="4" height="56" rx="2" fill="#6366f1"/>
+      <rect x="1062" y="128" width="52" height="5" rx="2.5" fill="#d6cfc4"/>
+      <rect x="1062" y="140" width="60" height="16" rx="8" fill="#eef0fe"/>
+      <text x="1092" y="152" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+            font-size="14" fill="#4338ca">AI 审核</text>
+    </g>
+  </g>
+</svg>

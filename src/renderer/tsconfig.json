@@ -1,0 +1,33 @@
+{
+  "extends": "expo/tsconfig.base",
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "jsxImportSource": "nativewind",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "baseUrl": ".",
+    "paths": { "@lezer/*": ["node_modules/@lezer/*"] },
+    "lib": [
+      "dom",
+      "esnext"
+    ],
+    "types": [
+      "nativewind/types"
+    ],
+    "skipLibCheck": true
+  },
+  "include": [
+    "app",
+    "components",
+    "lib",
+    "theme",
+    "../packages/core/src",
+    "../packages/types/src",
+    "nativewind-env.d.ts"
+  ],
+  "exclude": [
+    "../packages/types/src/index.ts"
+  ]
+}

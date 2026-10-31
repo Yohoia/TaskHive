@@ -1,0 +1,115 @@
+/* The NativeWind v4 entry file: the @tailwind directives make the generated utility set land in
+   this file's output (without them the web export emits only this passthrough — an unstyled app).
+   The original ships the fonts in an inline <style id="tds-ui-font"> with absolute /app URLs; the
+   variable-weight woff2 files live in public/fonts. Token values are verbatim from the original
+   CSS build (light :root, OS-dark media fallback, .dark, .light). */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: optional;
+  src: url('/app/fonts/inter-latin-wght-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 100 800;
+  font-display: optional;
+  src: url('/app/fonts/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+}
+
+:root {
+  --css-interop-darkMode: class dark;
+  --surface: 250 247 242;
+  --surface-secondary: 242 237 230;
+  --surface-tertiary: 232 226 217;
+  --surface-inset: 242 237 230;
+  --surface-elevated: 253 250 246;
+  --surface-hover: 242 237 230;
+  --text-primary: 28 25 23;
+  --text-secondary: 87 83 78;
+  --text-tertiary: 120 113 108;
+  --text-dim: 168 162 158;
+  --border-default: 226 219 209;
+  --border-strong: 206 198 187;
+  --card: 255 255 255;
+  color-scheme: light;
+  background-color: #faf7f2;
+}
+/* Before the theme module runs, follow the OS (the original CSS carries the same fallback);
+   the explicit .light / .dark classes then win. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: 24 24 27;
+    --surface-secondary: 31 31 35;
+    --surface-tertiary: 39 39 42;
+    --surface-inset: 9 9 11;
+    --surface-elevated: 31 31 35;
+    --surface-hover: 31 31 35;
+    --text-primary: 250 250 249;
+    --text-secondary: 212 212 216;
+    --text-tertiary: 113 113 122;
+    --text-dim: 82 82 91;
+    --border-default: 39 39 42;
+    --border-strong: 63 63 70;
+    --card: 31 31 35;
+  }
+}
+.dark {
+  --surface: 24 24 27;
+  --surface-secondary: 31 31 35;
+  --surface-tertiary: 39 39 42;
+  --surface-inset: 9 9 11;
+  --surface-elevated: 31 31 35;
+  --surface-hover: 31 31 35;
+  --text-primary: 250 250 249;
+  --text-secondary: 212 212 216;
+  --text-tertiary: 113 113 122;
+  --text-dim: 82 82 91;
+  --border-default: 39 39 42;
+  --border-strong: 63 63 70;
+  --card: 31 31 35;
+  color-scheme: dark;
+  background-color: #18181b;
+}
+.light {
+  --surface: 250 247 242;
+  --surface-secondary: 242 237 230;
+  --surface-tertiary: 232 226 217;
+  --surface-inset: 242 237 230;
+  --surface-elevated: 253 250 246;
+  --surface-hover: 242 237 230;
+  --text-primary: 28 25 23;
+  --text-secondary: 87 83 78;
+  --text-tertiary: 120 113 108;
+  --text-dim: 168 162 158;
+  --border-default: 226 219 209;
+  --border-strong: 206 198 187;
+  --card: 255 255 255;
+  color-scheme: light;
+  background-color: #faf7f2;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+#root {
+  font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-feature-settings: 'cv11', 'ss01';
+}
+
+/* Desktop shell: the preload adds .tds-desktop and injects --tds-titlebar-inset/-left. All
+   content sits below the inset band (the preload's own fixed drag strip covers that band), so
+   only the top padding applies — the traffic lights never overlap rows and no left inset is
+   needed (an earlier draft padded the whole sidebar left and left a dead strip down its edge). */
+.sidebar,
+.page-column {
+  padding-top: var(--tds-titlebar-inset, 0px);
+}

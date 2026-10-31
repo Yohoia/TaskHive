@@ -1,0 +1,24 @@
+{
+  "expo": {
+    "name": "TaskHive",
+    "slug": "taskhive",
+    "version": "0.1.0",
+    "platforms": [
+      "web"
+    ],
+    "scheme": "taskhive",
+    "userInterfaceStyle": "automatic",
+    "experiments": {
+      "baseUrl": "/app"
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single",
+      "basePath": "/app"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-status-bar"
+    ]
+  }
+}

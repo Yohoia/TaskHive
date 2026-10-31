@@ -1,0 +1,9 @@
+node_modules/
+out/
+release/
+coverage/
+.data/
+.next/
+.expo/
+*.log
+.DS_Store

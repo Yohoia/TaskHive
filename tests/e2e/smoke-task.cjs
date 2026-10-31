@@ -1,0 +1,246 @@
+// UI acceptance of the todo run against the production renderer, the local API, the forked
+// executor and real Git, through the original's run UI: bind repository → Start (plan first) →
+// plan document card / artifact panel → revise plan → version compare → plan document route →
+// Confirm → changes diff (panel and route) → request changes → AI review + automatic revision → run
+// history → Done with merge → rerun and read the past run.
+const { app, dialog } = require('electron');
+const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } = require('node:fs');
+const { join } = require('node:path');
+const { tmpdir } = require('node:os');
+const { execFileSync } = require('node:child_process');
+const directory = mkdtempSync(join(tmpdir(), 'taskhive-task-e2e-'));
+process.env.TASKHIVE_USER_DATA = join(directory, 'desktop');
+process.env.TASKHIVE_DATA_DIR = join(directory, 'data');
+process.env.TASKHIVE_PORT = '0';
+const repo = join(directory, 'repo'); mkdirSync(repo);
+const git = args => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+git(['init', '-b', 'main']); writeFileSync(join(repo, 'README.md'), '# Fixture\n'); git(['add', '.']);
+git(['-c', 'user.name=Test', '-c', 'user.email=test@local', 'commit', '-m', 'initial']);
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const assert = require('node:assert/strict');
+let model, timer, mergeMode = 'resolve';
+dialog.showErrorBox = (title, text) => { console.error(title, text); app.exit(2); };
+app.on('quit', () => { clearTimeout(timer); model?.close(); rmSync(directory, { recursive: true, force: true }); });
+app.on('browser-window-created', (_event, win) => {
+  const errors = [];
+  win.webContents.on('console-message', e => { if (e.level === 'error' || e.level === 3) errors.push(e.message); });
+  win.webContents.once('did-finish-load', async () => {
+    try {
+      win.setSize(1400, 900);
+      const base = new URL(win.webContents.getURL()).origin;
+      const request = async (path, method = 'GET', body) => {
+        const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+        const row = res.status === 204 ? null : await res.json(); assert.ok(res.ok, `${res.status}: ${JSON.stringify(row)}`); return row;
+      };
+      const js = source => win.webContents.executeJavaScript(source);
+      const until = async (fn, label) => { for (let i = 0; i < 300; i++) { if (await fn()) return; await wait(100); } throw Error(`Timed out: ${label}`); };
+      const text = () => js('document.body.innerText');
+      const shows = async (needle, label) => until(async () => (await text()).includes(needle), label ?? needle);
+      const CONTROLS = `[...document.querySelectorAll('button,[role="button"],[role="link"],[role="menuitem"],[role="tab"]')]`;
+      // `which`: 'first' | 'last' match; `by`: visible text, its prefix, one of its lines (a row with an
+      // avatar initial before the name), or the accessible label.
+      const find = (label, { by = 'text', which = 'first' } = {}) => `(()=>{const m=${CONTROLS}.filter(b=>${by === 'label'
+        ? `b.getAttribute('aria-label')===${JSON.stringify(label)}`
+        : by === 'prefix' ? `b.innerText.trim().startsWith(${JSON.stringify(label)})`
+        : by === 'line' ? `b.innerText.split('\\n').some(l=>l.trim()===${JSON.stringify(label)})` : `b.innerText.trim()===${JSON.stringify(label)}`});return m[${which === 'last' ? 'm.length-1' : '0'}];})()`;
+      const present = (label, options) => js(`!!${find(label, options)}`);
+      const enabled = (label, options) => js(`(()=>{const b=${find(label, options)};return !!b && !b.disabled && b.getAttribute('aria-disabled')!=='true';})()`);
+      const click = async (label, options) => {
+        await until(() => enabled(label, options), `enabled control ${label}`);
+        await js(`${find(label, options)}.click()`);
+        await wait(150);
+      };
+      const type = async (ariaLabel, value) => {
+        await until(() => js(`!!document.querySelector('textarea[aria-label=${JSON.stringify(ariaLabel)}],input[aria-label=${JSON.stringify(ariaLabel)}]')`), `field ${ariaLabel}`);
+        await js(`(()=>{const i=document.querySelector('textarea[aria-label=${JSON.stringify(ariaLabel)}],input[aria-label=${JSON.stringify(ariaLabel)}]');const proto=i.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(i,${JSON.stringify(value)});i.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+        await wait(200);
+      };
+      // A diff row's code text is its own element; the composer's bubble never equals it.
+      const diffRow = async code => until(() => js(`[...document.querySelectorAll('div')].some(d=>d.innerText===${JSON.stringify(code)})`), `diff row ${code}`);
+      const todoState = async id => request(`/api/todos/${id}`);
+      const buildOf = async id => request(`/api/builds/${(await todoState(id)).latestBuildId}`);
+
+      await js("localStorage.setItem('tds.locale','zh'); localStorage.setItem('tds-theme','light')");
+      // Enroll through the real preload bridge and observe the fork's readiness/count events.
+      await js("window.machineEvents=[]; window.__TDS_DESKTOP__.machine.onState(s=>window.machineEvents.push(s)); true;");
+      await win.loadURL(`${base}/app/resources/machines`);
+      await click('添加这台电脑');
+      await shows('管理这台电脑');
+      const machine = (await request('/api/teams/team-local/machines'))[0];
+      assert.ok(machine.isOnline);
+      assert.equal((await js('window.__TDS_DESKTOP__.machine.getState()')).machineId, machine.id);
+      await click('管理这台电脑'); await shows('接受新任务');
+      await type('机器名称', 'E2E local worker'); await click('保存');
+      await until(async () => (await request(`/api/teams/team-local/machines/${machine.id}`)).name === 'E2E local worker', 'machine renamed');
+
+      // Local adaptation: bind the project to the fixture repository.
+      await win.loadURL(`${base}/app/project/project-local/settings`);
+      await shows('绑定本机仓库', 'repository binding UI');
+      await type('Git 仓库的绝对路径', repo);
+      await click('绑定本机仓库');
+      await until(async () => !!(await request('/api/projects/project-local')).localPath, 'repository saved');
+      await request('/api/teams/team-local/providers', 'POST', { kind: 'custom', providerId: 'e2e', label: 'E2E fixture', baseUrl: `http://127.0.0.1:${model.address().port}/v1`, api: 'openai-completions', apiKey: 'fixture-test-key', models: [{ id: 'task-model' }] });
+      const agent = await request('/api/teams/team-local/agents', 'POST', { displayName: 'E2E coder', provider: 'e2e', modelId: 'task-model' });
+      await request('/api/teams/team-local/agents', 'POST', { displayName: 'E2E reviewer', provider: 'e2e', modelId: 'task-model' });
+      const todo = await request('/api/projects/project-local/todos', 'POST', { title: 'Milestone 2 acceptance', spec: 'Create result.txt and verify it.' });
+      await request(`/api/todos/${todo.id}`, 'PATCH', { assignment: { build: { agentId: agent.id } } });
+
+      // Start with a plan from the start sheet.
+      await win.loadURL(`${base}/app/todo/${todo.id}`);
+      await click('开始');
+      await shows('开始任务', 'start sheet');
+      await click('E2E local worker');
+      await click('先做规划');
+      await until(async () => (await todoState(todo.id)).phase === 'confirm', 'planning done');
+      assert.equal((await buildOf(todo.id)).pinnedMachineId, machine.id);
+      const plan1 = (await buildOf(todo.id)).planDocId;
+      assert.ok(plan1, 'the Build names its plan document');
+      // The plan turn's [plan](doc:…) marker renders as a document card; it opens the artifact panel.
+      await click('方案 · v1', { by: 'prefix' });
+      await shows('Write result.txt', 'plan in the artifact panel');
+      await until(() => enabled('确认'), 'confirm control');
+
+      // Revise the plan: a second version, then compare v1 → v2.
+      await type('请求修改…', 'Refine the plan');
+      await click('发送', { by: 'label' });
+      await until(async () => { const b = await buildOf(todo.id); return (await todoState(todo.id)).phase === 'confirm' && b.planDocId !== plan1; }, 'plan revision done');
+      await shows('Refine the verification steps', 'revised plan shown');
+      await click('版本', { by: 'label' });
+      await click('与其他版本对比…', { by: 'prefix' });
+      await click('v1 ·', { by: 'prefix', which: 'last' });
+      await shows('v1 → v2', 'plan comparison');
+      const plan2 = (await buildOf(todo.id)).planDocId;
+      await win.loadURL(`${base}/app/document/${plan2}?kind=plan`);
+      await shows('Run a Node verification', 'plan document route');
+      assert.ok((await text()).includes('v2'), 'document route shows the version');
+
+      // Confirm → the implementation turn → review with a changes document.
+      await win.loadURL(`${base}/app/todo/${todo.id}?tab=chat`);
+      await click('确认');
+      await until(async () => (await todoState(todo.id)).phase === 'review', 'build done');
+      const changes1 = (await buildOf(todo.id)).changesDocId;
+      assert.ok(changes1, 'the Build names its changes document');
+      await shows('result.txt', 'changes in the artifact panel');
+      await click('result.txt', { by: 'prefix' });
+      await diffRow('first');
+      assert.equal(git(['status', '--porcelain']), '', 'the bound repository stays untouched before merge');
+      await win.loadURL(`${base}/app/document/${changes1}?kind=changes`);
+      await shows('result.txt', 'changes document route');
+
+      // Request changes on the implement side.
+      await win.loadURL(`${base}/app/todo/${todo.id}?tab=chat`);
+      await type('请求修改…', 'Change result to second');
+      await click('发送', { by: 'label' });
+      await until(async () => (await todoState(todo.id)).phase === 'review' && (await buildOf(todo.id)).changesDocId !== changes1, 'revision done');
+      await click('result.txt', { by: 'prefix' });
+      await diffRow('second');
+
+      // Observe a live independent reviewer and stop it without offering to discard producer edits.
+      await click('AI 审核', { by: 'label' });
+      await click('选择审核 Agent', { by: 'prefix' });
+      await click('E2E reviewer', { by: 'line', which: 'last' });
+      await type('希望 Agent 审核时重点关注什么？（可选）', 'slow review');
+      await click('开始审核', { by: 'label' });
+      await shows('Partial independent review', 'streaming reviewer output');
+      await shows('AI 审核进行中… · E2E reviewer', 'live reviewer identity');
+      writeFileSync(join(__dirname, '../../docs/screenshots/phase4-ai-review-live.png'), (await win.capturePage()).toPNG());
+      const workerState = await js('window.__TDS_DESKTOP__.machine.getState()');
+      assert.equal(workerState.running, 1); assert.equal(workerState.status, 'running');
+      await win.loadURL(`${base}/app/resources/machines/${machine.id}`);
+      await shows('正在运行 1 个轮次'); await shows('Milestone 2 acceptance');
+      writeFileSync(join(__dirname, '../../docs/screenshots/phase4-local-machine.png'), (await win.capturePage()).toPNG());
+      await win.loadURL(`${base}/app/todo/${todo.id}`); await shows('Partial independent review');
+
+      await click('停止', { by: 'label' });
+      assert.equal((await text()).includes('丢弃本轮修改——方案和代码回到上一个版本'), false, 'read-only review stop has no discard control');
+      await click('停止', { which: 'last' });
+      await until(async () => (await todoState(todo.id)).phase === 'review' && (await buildOf(todo.id)).runs.at(-1).status === 'cancelled', 'review cancelled at human gate');
+      assert.equal(git(['show', `${(await buildOf(todo.id)).headSha}:result.txt`]), 'second');
+
+      // Start another review; its critique triggers a producer revision, then human review again.
+      await click('AI 审核', { by: 'label' });
+      await click('选择审核 Agent', { by: 'prefix' });
+      await click('E2E reviewer', { by: 'line', which: 'last' });
+      await click('开始审核', { by: 'label' });
+      await until(async () => (await todoState(todo.id)).phase === 'review' && git(['show', `${(await buildOf(todo.id)).headSha}:result.txt`]) === 'reviewed', 'AI review and automatic revision done');
+      await shows('Independent review findings', 'reviewer critique in conversation');
+      await click('查看附言');
+      await shows('slow review', 'persisted review focus note');
+
+      // Run history lists the current run.
+      await click('运行历史', { by: 'label' });
+      await shows('第 1 次运行', 'run history');
+      assert.ok((await text()).includes('当前'), 'current run badge');
+      await click('第 1 次运行', { by: 'prefix' });
+
+      // Done merges the Build's changes into the default branch.
+      await click('完成');
+      await shows('将改动合并到默认分支', 'merge confirmation');
+      await click('完成', { which: 'last' });
+      await until(async () => (await todoState(todo.id)).phase === 'done', 'task done');
+      assert.equal(git(['show', 'main:result.txt']), 'reviewed', 'merged into the default branch after review');
+      writeFileSync(join(__dirname, '../../docs/screenshots/phase4-milestone2-task.png'), (await win.capturePage()).toPNG());
+
+      // A rerun keeps the first run readable from history, without run controls.
+      await click('运行历史', { by: 'label' });
+      await click('重跑', { which: 'last' });
+      await click('先做规划');
+      await until(async () => (await todoState(todo.id)).phase === 'confirm' && (await todoState(todo.id)).buildHistory.length === 2, 'second plan done');
+      await click('运行历史', { by: 'label' });
+      await click('第 1 次运行', { by: 'prefix' });
+      await shows('这是第 1 次运行的历史记录，仅供查看', 'past run is read-only');
+      assert.equal(await present('确认'), false, 'a past run has no confirm control');
+      await click('回到最新');
+      await until(() => enabled('确认'), 'latest run controls back');
+
+      // Real conflict: isolated agent resolution returns to a new human Diff gate.
+      writeFileSync(join(repo, 'conflict.txt'), 'base\n'); git(['add', 'conflict.txt']);
+      git(['-c', 'user.name=Test', '-c', 'user.email=test@local', 'commit', '-qm', 'conflict base']);
+      const conflict = await request('/api/projects/project-local/todos', 'POST', { title: 'conflict task', spec: 'Preserve task and target changes.' });
+      await request(`/api/todos/${conflict.id}`, 'PATCH', { assignment: { build: { agentId: agent.id } } });
+      await request('/api/projects/project-local/builds', 'POST', { todoIds: [conflict.id], withPlan: false });
+      await until(async () => (await todoState(conflict.id)).phase === 'review', 'conflict task ready');
+      const oldDoc = (await buildOf(conflict.id)).changesDocId;
+      writeFileSync(join(repo, 'conflict.txt'), 'user\n'); git(['add', 'conflict.txt']);
+      git(['-c', 'user.name=Test', '-c', 'user.email=test@local', 'commit', '-qm', 'user target change']);
+      const target = git(['rev-parse', 'main']); mergeMode = 'slow';
+      await win.loadURL(`${base}/app/todo/${conflict.id}`);
+      await click('完成'); await shows('将改动合并到默认分支'); await click('完成', { which: 'last' });
+      await shows('Resolving the real merge conflict', 'live merge output');
+      await shows('正在解决合并冲突…', 'live merge phase');
+      assert.equal(git(['rev-parse', 'main']), target);
+      mergeMode = 'resolve';
+      await until(async () => (await todoState(conflict.id)).phase === 'review' && (await buildOf(conflict.id)).changesDocId !== oldDoc, 'resolved diff ready');
+      await shows('冲突已处理，请检查新的 Diff 后再次确认合并。', 'human merge gate');
+      assert.equal(git(['rev-parse', 'main']), target);
+      assert.equal(readFileSync(join(repo, 'conflict.txt'), 'utf8'), 'user\n');
+      await click('conflict.txt', { by: 'prefix' }); await diffRow('agent');
+      await until(async () => !(await text()).includes('正在解决合并冲突…'), 'start notification dismissed');
+      writeFileSync(join(__dirname, '../../docs/screenshots/phase4-merge-resolution.png'), (await win.capturePage()).toPNG());
+      await click('完成'); await shows('将改动合并到默认分支'); await click('完成', { which: 'last' });
+      await until(async () => (await todoState(conflict.id)).phase === 'done', 'resolved merge done after second confirmation');
+      assert.equal(readFileSync(join(repo, 'conflict.txt'), 'utf8'), 'agent\nuser\n');
+      await win.loadURL(`${base}/app/resources/machines/${machine.id}`); await shows('接受新任务');
+      await js("document.querySelector('[role=checkbox]').click()");
+      await until(async () => !(await request(`/api/teams/team-local/machines/${machine.id}`)).buildEnabled, 'machine stops accepting new tasks');
+      assert.equal((await js('window.__TDS_DESKTOP__.machine.getState()')).status, 'running', 'consent is distinct from online state');
+      await js("document.querySelector('[role=checkbox]').click()");
+      await until(async () => (await request(`/api/teams/team-local/machines/${machine.id}`)).buildEnabled, 'machine accepts again');
+      await click('移除机器'); await click('移除机器', { which: 'last' });
+      await shows('添加这台电脑'); assert.equal((await js('window.__TDS_DESKTOP__.machine.getState()')).status, 'idle');
+      await click('添加这台电脑'); await shows('管理这台电脑');
+      const reEnrolled = (await request('/api/teams/team-local/machines'))[0];
+      assert.notEqual(reEnrolled.id, machine.id); assert.equal(reEnrolled.deviceId, machine.deviceId);
+      assert.equal(readFileSync(join(repo, 'conflict.txt'), 'utf8'), 'agent\nuser\n');
+      assert.deepEqual(errors, []);
+      console.log('[task-e2e] PASS: local enrollment + live worker/activity + task selection + full task/review/conflict + consent + removal/re-enrollment');
+      clearTimeout(timer); app.quit();
+    } catch (error) { console.error('[task-e2e] FAIL', error); clearTimeout(timer); app.exit(2); }
+  });
+});
+(async () => {
+  const { modelServer } = await import('../integration/task-model.mjs'); model = modelServer([], { mergeMode: () => mergeMode });
+  await new Promise(resolve => model.listen(0, '127.0.0.1', resolve));
+  timer = setTimeout(() => { console.error('[task-e2e] timeout'); app.exit(3); }, 150000);
+  require('../../out/main/index.cjs');
+})().catch(error => { console.error(error); app.exit(2); });

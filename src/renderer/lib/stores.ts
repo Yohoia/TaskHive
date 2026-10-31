@@ -394,11 +394,20 @@ export interface ChipRefs {
   machines: Record<string, { id: string; name: string }>
   docs: Record<string, { id: string; kind: string; version: number }>
 }
+export interface SteerMessage {
+  messageId: string
+  content: string
+  createdAt: number
+  runId?: string
+  status?: 'queued' | 'held' | 'delivered' | 'retracted'
+  reason?: string
+}
 export interface MessagesResponse {
   messages: ChatMessage[]
   chips?: ChipRefs
   historyEpoch: number
   activeRun: unknown
+  steerPending?: SteerMessage[]
   nextCursor: unknown
 }
 // Rename and delete throw the server's error for the caller to toast.

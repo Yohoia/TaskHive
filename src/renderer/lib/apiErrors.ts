@@ -6,6 +6,12 @@ import { ApiError } from './api';
 import type { TKey, Translate, TParams } from './i18n';
 
 const CODES: Record<string, TKey> = {
+  invalid_question: 'invalid_question',
+  invalid_question_answer: 'invalid_question_answer',
+  question_not_found: 'question_not_found',
+  question_closed: 'question_closed',
+  question_unavailable: 'question_unavailable',
+
   machine_busy: 'machine_busy',
   machine_other_team: 'machine_other_team',
   machine_build_disabled: 'machine_build_disabled',

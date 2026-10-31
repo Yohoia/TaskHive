@@ -13,6 +13,8 @@ export function modelServer(seen, options = {}) {
       const reviewing = userText.startsWith('TaskHive independent review');
       const merging = userText.startsWith('TaskHive merge conflict resolution.');
       const mergeMode = options.mergeMode?.(userText) ?? 'resolve';
+      const questionFixture = userText.includes('question fixture');
+      const questionAnswer = userText.startsWith('Q: ');
       const automaticRevision = userText.startsWith('Address this independent AI review');
       const failKey = reviewing ? /^Focus note: (.*)$/m.exec(userText)?.[1] : prompt;
       const toolReply = body.messages.slice(lastUser + 1).some(message => message.role === 'tool');
@@ -22,6 +24,30 @@ export function modelServer(seen, options = {}) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const frame = (delta, finish = null) => res.write(`data: ${JSON.stringify({ id: 'test', object: 'chat.completion.chunk', created: 1, model: 'task-model', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
       frame({ role: 'assistant' });
+      if (questionFixture && body.tools.some(t => t.function.name === 'ask_user')) {
+        const questions = [
+          { question: '选择存储方式？', header: '存储', options: [{ label: 'SQLite', description: '适合本机使用（推荐）' }, { label: 'PostgreSQL' }] },
+          { question: '需要哪些能力？', multiSelect: true, options: [{ label: '搜索' }, { label: '导出' }] },
+          { question: '数据保留多久？', options: [{ label: '7 天' }, { label: '30 天' }] },
+        ];
+        frame({ content: 'Please answer before I proceed.' });
+        const calls = [['ask_user', { questions }]];
+        if (body.tools.some(t => t.function.name === 'write')) calls.push(['write', { path: 'after-question.txt', content: 'must not run' }]);
+        calls.forEach(([name, args], index) => frame({ tool_calls: [{ index, id: `question-${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }));
+        frame({}, 'tool_calls'); res.end('data: [DONE]\n\n'); return;
+      }
+      if (questionAnswer) {
+        const chief = body.tools.some(t => t.function.name === 'projects');
+        const coding = body.tools.some(t => t.function.name === 'bash');
+        if (coding && !toolReply) { frame({ tool_calls: [{ index: 0, id: 'answer-write', type: 'function', function: { name: 'write', arguments: JSON.stringify({ path: 'answer.txt', content: userText }) } }] }); frame({}, 'tool_calls'); }
+        else { frame({ content: chief ? 'Your answers are recorded. Waiting for your next request.' : coding ? 'Implemented your recorded answers.' : `Plan ready.\n<plan># Answered plan\n\n${userText}\n</plan>` }); frame({}, 'stop'); }
+        res.end('data: [DONE]\n\n'); return;
+      }
+      if (userText.startsWith('withdraw:')) {
+        if (!toolReply) { frame({ tool_calls: [{ index: 0, id: 'withdraw', type: 'function', function: { name: 'close_question', arguments: JSON.stringify({ docId: userText.slice(9), note: 'Resolved elsewhere' }) } }] }); frame({}, 'tool_calls'); }
+        else { frame({ content: 'Withdrawal request handled.' }); frame({}, 'stop'); }
+        res.end('data: [DONE]\n\n'); return;
+      }
       if (userText === 'machine chief hold') {
         frame({ content: 'Local Chief on registered worker' }); const timer = setInterval(() => frame({ content: '.' }), 100); res.on('close', () => clearInterval(timer)); return;
       }

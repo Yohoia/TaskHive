@@ -14,9 +14,17 @@ type Session = Awaited<ReturnType<Sdk['createAgentSession']>>['session'];
 
 let sdkPromise: Promise<Sdk> | null = null;
 const loadSdk = () => (sdkPromise ??= import('@earendil-works/pi-coding-agent'));
-const running = new Map<string, { session?: Session; cancelled: boolean }>();
+type Steer = Extract<ExecutorInbound, { type: 'steer' }>['entry'];
+interface StepState { session?: Session; cancelled: boolean; entries: Map<string, Steer>; settle?: (decision: 'continue' | 'finish') => void; interruptBash?: () => void; promptSteerId?: string }
+const running = new Map<string, StepState>();
+function injectSteer(state: StepState, entry: Steer): void {
+  if (state.entries.has(entry.id) || state.cancelled) return;
+  state.entries.set(entry.id, entry);
+  state.session?.agent.steer({ role: 'user', content: entry.content, timestamp: entry.createdAt, steerId: entry.id } as never);
+  if (entry.interrupt) state.interruptBash?.();
+}
 const tasks = new Set<Promise<void>>();
-const toolCalls = new Map<string, (text: string) => void>();
+const toolCalls = new Map<string, (reply: { text: string; endTurn?: boolean }) => void>();
 let shuttingDown = false;
 
 function send(message: ExecutorOutbound): void {
@@ -30,7 +38,7 @@ async function shutdown(): Promise<void> {
   // waits for the agent to become idle. Exiting the Node process alone leaves bash alive.
   const aborts: Promise<void>[] = [];
   for (const state of running.values()) {
-    state.cancelled = true;
+    state.cancelled = true; state.settle?.('finish');
     if (state.session) aborts.push(state.session.abort());
   }
   await Promise.allSettled(aborts);
@@ -65,25 +73,26 @@ function remoteTools(step: ExecutorStep) {
     label: def.label,
     description: def.description,
     parameters: def.parameters as never,
+    ...(def.endsTurn ? { executionMode: 'sequential' as const } : {}),
     async execute(_toolCallId: string, params: unknown, signal?: AbortSignal) {
-      const text = await callServerTool(step.stepId, def.name, params, signal);
-      return { content: [{ type: 'text' as const, text }], details: {} };
+      const reply = await callServerTool(step.stepId, def.name, params, signal);
+      return { content: [{ type: 'text' as const, text: reply.text }], details: {}, ...(reply.endTurn ? { terminate: true } : {}) };
     },
   }));
 }
-function callServerTool(stepId: string, name: string, params: unknown, signal?: AbortSignal): Promise<string> {
+function callServerTool(stepId: string, name: string, params: unknown, signal?: AbortSignal): Promise<{ text: string; endTurn?: boolean }> {
   if (signal?.aborted) return Promise.reject(new Error(`${name} aborted`));
   const callId = crypto.randomUUID();
   return new Promise((resolve, reject) => {
     const onAbort = () => { toolCalls.delete(callId); reject(new Error(`${name} aborted`)); };
     signal?.addEventListener('abort', onAbort, { once: true });
-    toolCalls.set(callId, text => { signal?.removeEventListener('abort', onAbort); toolCalls.delete(callId); resolve(text); });
+    toolCalls.set(callId, reply => { signal?.removeEventListener('abort', onAbort); toolCalls.delete(callId); resolve(reply); });
     send({ type: 'tool_call', stepId, callId, name, params });
   });
 }
 
 async function runStep(step: ExecutorStep): Promise<void> {
-  const state = { cancelled: false } as { session?: Session; cancelled: boolean };
+  const state: StepState = { cancelled: false, entries: new Map() };
   running.set(step.stepId, state);
   const started = Date.now();
   const frame = (body: ExecutorFrame) => send({ type: 'frame', stepId: step.stepId, frame: body });
@@ -132,6 +141,15 @@ async function runStep(step: ExecutorStep): Promise<void> {
     const sessionManager = step.persistent
       ? sdk.SessionManager.continueRecent(step.cwd, step.sessionDir)
       : sdk.SessionManager.inMemory(step.cwd);
+    // Reuse pi's local shell backend; only the explicit interrupt flag aborts these commands.
+    const commands = new Set<{ controller: AbortController; onData: (data: Buffer) => void }>();
+    const baseBash = sdk.createLocalBashOperations();
+    const bash = sdk.createBashToolDefinition(step.cwd, { operations: { exec: async (command, cwd, options) => {
+      const entry = { controller: new AbortController(), onData: options.onData }; commands.add(entry);
+      try { return await baseBash.exec(command, cwd, { ...options, signal: options.signal ? AbortSignal.any([options.signal, entry.controller.signal]) : entry.controller.signal }); }
+      finally { commands.delete(entry); }
+    } } });
+    state.interruptBash = () => { for (const command of commands) { command.onData(Buffer.from('\n[command interrupted by explicit user instruction]\n')); command.controller.abort(); } };
     const { session } = await sdk.createAgentSession({
       cwd: step.cwd,
       agentDir: step.agentDir,
@@ -140,12 +158,14 @@ async function runStep(step: ExecutorStep): Promise<void> {
       resourceLoader: loader,
       // Like the machine, the allowlist names the remote tools too (machine-dist.js:25174).
       tools: [...step.tools, ...(step.remoteTools ?? []).map(def => def.name)],
-      customTools: remoteTools(step) as never,
+      customTools: [...remoteTools(step), ...(step.tools.includes('bash') ? [bash] : [])] as never,
       sessionManager,
       settingsManager: sdk.SettingsManager.inMemory(),
       thinkingLevel: (step.agent.thinkingLevel || undefined) as never,
     });
     state.session = session;
+    session.agent.steeringMode = 'all';
+    for (const entry of state.entries.values()) session.agent.steer({ role: 'user', content: entry.content, timestamp: entry.createdAt, steerId: entry.id } as never);
     frame({ type: 'stage', stage: 'prepare', state: 'done' });
     if (state.cancelled) {
       finish({ text: '', stopReason: 'aborted', cancelled: true });
@@ -158,8 +178,16 @@ async function runStep(step: ExecutorStep): Promise<void> {
       frame({ text: '\n\n' });
     };
     session.subscribe(event => {
+      if (event.type === 'message_start' && event.message.role === 'user') {
+        const id = (event.message as unknown as { steerId?: string }).steerId ?? state.promptSteerId;
+        state.promptSteerId = undefined;
+        if (id && state.entries.delete(id)) send({ type: 'steer_delivered', stepId: step.stepId, messageId: id });
+      }
       if (event.type === 'tool_execution_end') {
-        const result = event.result as { content?: { type: string; text?: string }[] } | undefined;
+        const result = event.result as { terminate?: boolean; content?: { type: string; text?: string }[] } | undefined;
+        // pi terminates the tool batch natively. Abort after its result is emitted to also
+        // prevent later tools in the same assistant batch from running past the question.
+        if (result?.terminate) void session.abort().catch(() => {});
         frame({ type: 'tool_end', toolName: event.toolName, isError: event.isError,
           detail: (result?.content ?? []).filter(part => part.type === 'text').map(part => part.text ?? '').join('\n').slice(0, 12000) });
         return;
@@ -210,6 +238,18 @@ async function runStep(step: ExecutorStep): Promise<void> {
     });
     frame({ type: 'stage', stage: 'model', state: 'start' });
     await session.prompt(step.prompt);
+    // A two-phase finish closes the race between the last model call and server acceptance.
+    // The server either supplies pending messages to this same session or seals the turn.
+    while (!state.cancelled && !shuttingDown) {
+      const decision = await new Promise<'continue' | 'finish'>(resolve => { state.settle = resolve; send({ type: 'idle', stepId: step.stepId }); });
+      state.settle = undefined;
+      if (decision === 'finish' || state.cancelled) break;
+      const entries = [...state.entries.values()]; if (!entries.length) continue;
+      session.agent.clearSteeringQueue();
+      const first = entries[0]; state.promptSteerId = first.id;
+      for (const entry of entries.slice(1)) session.agent.steer({ role: 'user', content: entry.content, timestamp: entry.createdAt, steerId: entry.id } as never);
+      await session.prompt(first.content);
+    }
     frame({ type: 'stage', stage: 'model', state: 'done' });
     const failed = lastStopReason === 'error' && !state.cancelled;
     finish({
@@ -265,11 +305,26 @@ process.on('message', (raw: unknown) => {
     tasks.add(task);
     void task.finally(() => tasks.delete(task));
   }
-  if (message.type === 'tool_result') { toolCalls.get(message.callId)?.(message.text); return; }
+  if (message.type === 'tool_result') { toolCalls.get(message.callId)?.({ text: message.text, endTurn: message.endTurn }); return; }
+  if (message.type === 'steer') { const state = running.get(message.stepId); if (state) injectSteer(state, message.entry); return; }
+  if (message.type === 'settle') { running.get(message.stepId)?.settle?.(message.decision); return; }
+  if (message.type === 'steer_retract') {
+    const state = running.get(message.stepId); const entry = state?.entries.get(message.messageId);
+    let removed = false;
+    if (state && entry) {
+      const queue = state.session?.agent.peekQueuedMessages() as unknown as { steerId?: string }[] | undefined;
+      if (!state.session || queue?.some(m => m.steerId === entry.id)) {
+        state.entries.delete(entry.id);
+        if (state.session) { state.session.agent.clearSteeringQueue(); for (const m of queue ?? []) if (m.steerId !== entry.id) state.session.agent.steer(m as never); }
+        removed = true;
+      }
+    }
+    send({ type: 'steer_retracted', stepId: message.stepId, messageId: message.messageId, requestId: message.requestId, removed }); return;
+  }
   if (message.type === 'cancel') {
     const state = running.get(message.stepId);
     if (!state) return;
-    state.cancelled = true;
+    state.cancelled = true; state.settle?.('finish');
     void state.session?.abort().catch(() => undefined);
   }
 });

@@ -38,7 +38,7 @@ taskhive/
     scripts/                 前端构建辅助（mount-at-app.mjs、extract-locales.mjs）
     public/                  静态资源原样进导出根（favicon、fonts/ 两个原版 woff2）
     （package.json/app.json/tsconfig/babel/metro/tailwind/global.css 为工程配置）
-  src/server/                本地回环服务：api.ts、runs.ts（会话调度）、taskRuns.ts（任务闭环）、todos.ts（建/改 todo）、chiefTools.ts（Chief 团队工具）、machines.ts（本机登记/选择/状态）、workspace.ts（本机 Git）、store.ts、renderer.ts、index.ts、cli.ts
+  src/server/                本地回环服务：api.ts、runs.ts（会话调度）、taskRuns.ts（任务闭环）、todos.ts（建/改 todo）、chiefTools.ts（Chief 团队工具）、machines.ts（本机登记/选择/状态）、questions.ts（问答卡/回答校验）、workspace.ts（本机 Git）、store.ts、renderer.ts、index.ts、cli.ts
     next/                    Next.js 项目（只放 pages/api 与配置）
   src/executor/              本地执行器（服务端 fork 的子 Node 进程，内嵌 pi 运行时）
   src/shared/                main / preload / server / executor 共用的协议与常量
@@ -96,7 +96,7 @@ Electron 组织约定：`package.json.main` 始终指向 `out/main/index.cjs`；
 - 里程碑 1：Chief 真实 pi 会话、流式输出、停止、历史和用量，已实现。
 - 里程碑 2：单个 Todo 的本机仓库绑定、独立工作树、只读规划、确认后执行、工具日志、计划文档、真实 Diff/快照、继续修改与完成，已实现。停止和中断重启保留文件，失败后可新建一次运行；验证范围见 VALIDATION.md。
 - Chief 团队工具：核心集合已实现，含 run_review（见 VALIDATION.md）。
-- 独立 AI 审核：计划/代码只读审核、意见入对话、原 Agent 自动修订和停止/失败恢复已实现。合并时自动解决冲突也已实现：独立工作树解决后生成新版 Diff，停回人工审阅，再次确认才落地；支持停止/丢弃、失败重试与中断恢复。本地机器登记已实现：真实执行器在线状态、活动任务、机器选择、任务开关与移除/重启恢复。阶段 4 剩余：问答卡和执行中途插话。
+- 独立 AI 审核：计划/代码只读审核、意见入对话、原 Agent 自动修订和停止/失败恢复已实现。合并时自动解决冲突也已实现：独立工作树解决后生成新版 Diff，停回人工审阅，再次确认才落地；支持停止/丢弃、失败重试与中断恢复。本地机器登记已实现：真实执行器在线状态、活动任务、机器选择、任务开关与移除/重启恢复。问答卡已实现：计划/执行和 Chief 的结构化提问、单选/多选/自填、回答后继续、撤回与历史保护。阶段 4 剩余：执行中途插话。
 - 后续里程碑：批量队列/并发策略、托管推送、自动重试，以及调度与 MCP。
 
 ### 5. 扩展与发布（后续阶段）

@@ -11,7 +11,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { openReconnectingSource, createTeamStreamReader } from './sse';
-import type { ChatMessage, ChipRefs, MessagesResponse } from './stores';
+import type { ChatMessage, ChipRefs, MessagesResponse, SteerMessage } from './stores';
 
 export type TurnBlock = { type: 'thinking'; text: string } | { type: 'tool'; toolName: string; detail: string; startedAt: number };
 export interface LiveTurn {
@@ -27,6 +27,7 @@ export interface LiveTurn {
 }
 
 interface ActiveRunWire { id: string; text: string; tool?: { toolName: string; detail: string; startedAt?: number }; createdAt: number; phase?: string; agent?: ChatMessage['agent'] }
+export interface SteerPending extends SteerMessage { status: 'queued' | 'held' }
 const EMPTY_CHIPS: ChipRefs = { todos: {}, projects: {}, skills: {}, machines: {}, docs: {} };
 const STREAM_STALE_MS = 10000;
 
@@ -38,6 +39,7 @@ export function useConversation(teamId: string | null, threadId: string | null, 
   onTurnEnd.current = options.onTurnEnd;
   const [live, setLive] = useState<LiveTurn | null>(null);
   const [chips, setChips] = useState<ChipRefs>(EMPTY_CHIPS);
+  const [steerPending, setSteerPending] = useState<SteerPending[]>([]);
   const liveRef = useRef<LiveTurn | null>(null);
   const update = (next: LiveTurn | null) => { liveRef.current = next; setLive(next); };
 
@@ -46,6 +48,7 @@ export function useConversation(teamId: string | null, threadId: string | null, 
     if (!data) return;
     setMessages(data.messages);
     setChips(data.chips ?? EMPTY_CHIPS);
+    setSteerPending((data.steerPending ?? []).filter((row): row is SteerPending => row.status === 'queued' || row.status === 'held'));
     const run = data.activeRun;
     // A reload mid-turn (module 726 entry:70992) seeds the blocks with the tool in flight.
     update(run ? { id: run.id, text: run.text, blocks: run.tool ? [{ type: 'tool', ...run.tool, startedAt: run.tool.startedAt ?? Date.now() }] : [], tool: run.tool ?? null, stage: null, retry: null, createdAt: run.createdAt, phase: run.phase, agent: run.agent } : null);
@@ -54,6 +57,7 @@ export function useConversation(teamId: string | null, threadId: string | null, 
   useEffect(() => {
     setMessages(threadId ? null : []);
     setChips(EMPTY_CHIPS);
+    setSteerPending([]);
     update(null);
     if (!threadId) return;
     // The stream carries no seq; the reader only reports reopen, which refetches.
@@ -101,6 +105,22 @@ export function useConversation(teamId: string | null, threadId: string | null, 
         case 'retry':
           if (current) update({ ...current, retry: Number(event.maxAttempts) ? { attempt: Number(event.attempt), maxAttempts: Number(event.maxAttempts) } : null });
           break;
+        case 'steer_pending': {
+          const row = event as unknown as SteerMessage;
+          if (!row.messageId) break;
+          if (row.status === 'retracted' || row.status === 'delivered') setSteerPending(rows => rows.filter(item => item.messageId !== row.messageId));
+          else setSteerPending(rows => rows.some(item => item.messageId === row.messageId) ? rows.map(item => item.messageId === row.messageId ? { ...item, ...row, status: row.status === 'held' ? 'held' : 'queued' } : item) : [...rows, { ...row, status: row.status === 'held' ? 'held' : 'queued' }]);
+          break;
+        }
+        case 'steer': {
+          const messageId = String(event.messageId ?? '');
+          setSteerPending(rows => rows.filter(item => item.messageId !== messageId));
+          if (messageId && typeof event.content === 'string') setMessages(rows => rows ? (rows.some(item => item.id === messageId) ? rows : [...rows, { id: messageId, role: 'user', content: event.content as string, createdAt: Number(event.createdAt ?? Date.now()), origin: 'steer' }]) : rows);
+          break;
+        }
+        case 'steer_retract':
+          setSteerPending(rows => rows.filter(item => item.messageId !== String(event.messageId ?? '')));
+          break;
         case 'state':
         case 'failed':
           void reload(threadId);
@@ -147,7 +167,19 @@ export function useConversation(teamId: string | null, threadId: string | null, 
     await api(`/api/teams/${encodeURIComponent(teamId)}/chief/threads/${encodeURIComponent(threadId)}/steps`, { method: 'DELETE' });
   }, [teamId, threadId]);
 
+  const sendSteer = useCallback(async (content: string, interrupt = false) => {
+    if (!threadId || !content.trim()) return null;
+    const clientMessageId = newClientMessageId();
+    const response = await api<{ messageId?: string; createdAt?: number; runId?: string }>(`/api/conversations/${encodeURIComponent(threadId)}/steer`, { method: 'POST', body: { content: content.trim(), interrupt, runId: liveRef.current?.id, clientMessageId } });
+    if (response.messageId) setSteerPending(rows => rows.some(row => row.messageId === response.messageId) ? rows : [...rows, { messageId: response.messageId!, content: content.trim(), createdAt: response.createdAt ?? Date.now(), status: 'queued' }]);
+    return response;
+  }, [threadId]);
+  const retractSteer = useCallback(async (messageId: string) => {
+    if (!threadId) return;
+    await api(`/api/conversations/${encodeURIComponent(threadId)}/steer`, { method: 'DELETE', body: { messageId } });
+    setSteerPending(rows => rows.filter(row => row.messageId !== messageId));
+  }, [threadId]);
   const refetch = useCallback(async () => { if (threadId) await reload(threadId); }, [threadId, reload]);
 
-  return { messages, chips, live, send, stop, submit, setMessages, reload: refetch };
+  return { messages, chips, live, steerPending, send, sendSteer, retractSteer, stop, submit, setMessages, reload: refetch };
 }

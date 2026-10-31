@@ -140,7 +140,7 @@ data: {"type":"ping","seq":1}
 
 中断与关闭：退出时父进程等待执行器结束再关闭 SQLite；执行器收到 SIGTERM/SIGINT/SIGHUP 或 IPC 断开时中止会话并等待 pi 清理工具（包括 detached bash 进程组），8 秒上限。重启时运行中的轮次标 `failed`、`errorMessage:'executor_interrupted'`，todo 进入 `failed`；`recoverWorkspaceDiffs` 为被中断的执行轮补做 checkpoint 和 changes 文档，之后可 retry 或重新运行；不会自动续跑或标成成功。
 
-本地未提供：核对清单 `withChecklist:true`（501 `checklist_not_connected`）、PR、推送、回退 `/api/conversations/:id/restore` 与 `pendingRestore`、steer、问答卡。删除或 reset 不删除 worktree/分支，清理入口尚未提供。worktree 是 Git 文件隔离，执行器以当前本机用户权限运行。
+本地未提供：核对清单 `withChecklist:true`（501 `checklist_not_connected`）、PR、推送、回退 `/api/conversations/:id/restore` 与 `pendingRestore`、steer。删除或 reset 不删除 worktree/分支，清理入口尚未提供。worktree 是 Git 文件隔离，执行器以当前本机用户权限运行。
 
 本地适配（非原版）：
 
@@ -198,7 +198,7 @@ Chief 发送（阶段 4 里程碑 1，已实现）：
 - `DELETE` 同路径停止当前一轮，返回 `{ok}`；已产出的文本保留，消息 `stopReason:'cancelled'`。
 - `GET /api/conversations/:id/stream`：SSE 默认 message 事件，每 4s `{"type":"ping"}`。事件序列 `step_start{assistantMessageId,messagePhase,userMessageId,userText,userCreatedAt,assistantCreatedAt,agent}` → `delta{text}` / `thinking{text}` / `tool_start{toolName,detail,startedAt}` / `stage{stage,state}` / `retry{attempt,maxAttempts}` / `compact{active}` → `state{messageId,durationMs,stopReason?}` 或 `failed{messageId,error,durationMs}`（模块 1458）。
 - 有进行中的一轮时删除会话返回 409 `run_active`。线程变更经团队流 `chief_thread{doc}` 推送。
-- 执行：本地服务端 fork `out/executor/index.js`（pi 运行时），见 VALIDATION.md。steer、questionAnswer、附件尚未实现。
+- 执行：本地服务端 fork `out/executor/index.js`（pi 运行时），见 VALIDATION.md。questionAnswer 已接入（见问答卡契约）；steer、附件尚未实现。
 
 Chief 团队工具（阶段 4，2026-10-31）：
 
@@ -220,10 +220,25 @@ Chief 团队工具（阶段 4，2026-10-31）：
 | `message_todo` | 原名 | confirm/review/failed 时以 `origin:'chief'` 发起计划/执行修订；运行中插话与 `interrupt` 拒绝 |
 | `complete_todos` / `close_todos` / `reopen_todos` | 原名 | 走 `/api/todos/:id/{complete,close,uncomplete|reopen}`，提示消息带 `agent/agentId` |
 
-未提供（不注册，提示词中写明）：`merge_builds`、`schedules`/`schedule_todo`/`unschedule_todo`、`issues`/`pull_requests`/`workflow_runs`、密钥与连接工具、`machines`、`skills`、`watch_todos`/`set_wake`、`ask_user`/问答卡、`update_topic_brief`、建项目/Agent。
+未提供（不注册，提示词中写明）：`merge_builds`、`schedules`/`schedule_todo`/`unschedule_todo`、`issues`/`pull_requests`/`workflow_runs`、密钥与连接工具、`machines`、`skills`、`watch_todos`/`set_wake`、`update_topic_brief`、建项目/Agent。
 
-- Chief 提示（重建自 llms-full.txt「Chief」）：只编排不写代码；进度靠工具查询；用户要求才运行，自己的主意先用文字询问（本地无问答卡）；`confirm_builds` 只在用户最新消息批准时调用；spec 四段式（原话引用、带来源的事实、带来源的约束、待定问题）；todo/项目用 `[#seq](todo:id)` / `[名称](project:id)` 标记引用；明确列出本地不可用的能力。
+- Chief 提示（重建自 llms-full.txt「Chief」）：只编排不写代码；进度靠工具查询；用户要求才运行，自己的主意先用 ask_user 问答卡询问；`confirm_builds` 只在用户最新消息批准时调用；spec 四段式（原话引用、带来源的事实、带来源的约束、待定问题）；todo/项目用 `[#seq](todo:id)` / `[名称](project:id)` 标记引用；明确列出本地不可用的能力。
 - `/messages` 的 `chips`（ChipRefs，types:3984）：按消息中的 `todo:`/`project:`/`skill:`/`doc:` 标记批量解析，只解析会话所属团队的实体；todos 附 `projectName`。前端：`components/todo/RefChip.tsx`（原版 ContentMarkdown 的 chip：todo 显示 TodoMention 图标+序号，项目显示项目徽标+名称，文档显示文档图标+标签），`components/chat/TurnTrailer.tsx`（TurnTrailer/ThinkingBlocks/TurnStatus：流式时转圈+耗时+tracePreview，展开为 `$ 工具 详情` 列表；结束为「完成 Ns」/「已被 X 停止」/截断提示）。悬停卡片未实现。
+
+### 问答卡（阶段 4）
+
+原版依据：types:2047–2100、2490–2505、3487–3495，web QuestionCard 的 questionAnswer 提交（entry:169650–169683）和本地原文 /docs/chief 与规划提问说明。窄模块 packages/types/src/question.ts 保存协议和共享选择/格式化助手；服务端 questions.ts 自写校验、作用域和持久化，不声称恢复了云端 sink。
+
+- 平台工具 ask_user 对计划/执行轮与 Chief 开放；参数 questions[1–3]，每题 question、可选 header/multiSelect、options[2–4]{label,description?}。自动加入“其他”自填行，原哨兵为 __other__，不会与字面 Other 选项碰撞。不传客户端 todoId/团队/会话控制权限，作用域来自当前执行步骤。
+- 每轮以 question-runId 为固定文档 ID 去重，content 是不可变 JSON{questions,todoId?}，kind:question、runId、agentId、teamId 与本地 questionScope/questionPhase/answerSide。BuildRun.questionDocIds 登记引用，轮次结束调用 withQuestionRefs 补齐模型遗漏的 [Question](doc:id)，中断重启同样修复缺失引用。
+- 提问结束当前轮次并停在人工关口，释放执行器任务占用；不等待用户时长期挂着模型请求。直接复用 pi 的工具 terminate、sequential 和 abort，保留成功工具结果，并阻止同一 assistant 批次中 ask_user 后面的工具继续执行。未成功的提问不触发停轮。
+- 计划轮只提问时不把问题回复兜底成计划，不创建 planDoc，不显示确认按钮；用户回答后生成计划仍需人工确认。执行轨提问也只停在 review，回答不会自动完成或合并。
+- Build 回答沿用 POST /api/builds/:b/steps：{action:revision,side,questionAnswer:{docId,answer:[{chosen,other?}]},feedback?}。Chief 回答沿用 POST /api/teams/:t/chief/threads/:thread/steps：{questionAnswer:{docId,answer}}，无需 content。服务端从原问题与合法选择重建 Q:/A:，忽略伪造的客户端反馈文本；用户消息 origin:answer。答案一题一项/多项规则、允许的标签、去重与 other 非空（最多 8000 字）均校验，未填完 400 invalid_question_answer。
+- 答案先验证父会话/团队、最新 Build、当前关口、模型与机器，再与接受下一轮的用户消息在同一 SQLite 事务中记录 answer/answeredAt/answerRunId。接受前失败保持未回答；接受后模型报错不撤销用户已给出的答案。重复或撤回后提交 409 question_closed；错误会话/团队 404 question_not_found；繁忙/过期运行沿用 run_active/SUPERSEDED_BUILD_ERROR。重启后的失败规划可根据卡片记录的 plan 轨道继续，不会按 failed 的默认执行轨误开代码权限。
+- Chief 的 close_question{docId,note} 只撤回本主题尚未回答的卡片，保存 closedAt/closedNote、展示撤回原因；不能撤回其他主题、其他团队或已回答卡片。撤回不伪造答案。删除 Chief 主题也清理其文档，重置 Build 沿用既有文档清理。
+- UI 共享 DocumentCard/QuestionCard，显示单选、多选提示、自填、提交前完整性校验、已回答即时折叠与展开只读。草稿仅在当前 renderer 会话的正常路由导航间保留，未提交不写数据库；完整刷新会清除草稿。问题原文和已提交答案跨重启保存。终态不继续轮询；接收 document 团队事件与未答卡片的轻量定时刷新。旧 Build 卡片不可回答，其他会话引用只读。
+
+范围：不向独立审核或合并冲突临时轮开放 ask_user；这些轮次保留既有失败/人工审阅路径。Chief 转发卡片的跨会话直接代答、监控唤醒、问题通知和 restore 回卷未接入。平台只校验选择合法与轮次边界，不能保证真实模型提出问题的质量；测试模型为本机确定性端点。
 
 ### 本地机器登记（阶段 4）
 

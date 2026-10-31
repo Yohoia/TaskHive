@@ -1,3 +1,6 @@
+import { pendingSteers, queuedForRun, holdSteers, wireSteer, type SteerEntry } from './steering';
+import { QUESTION_PROMPT, questionToolset, questionIds, commitQuestionAnswer, type PreparedAnswer } from './questions';
+import { withQuestionRefs } from '../../packages/types/src/question';
 // Local runs: the server half of the execution loop. It plays the original cloud server's role
 // toward a forked local executor (src/executor): builds the step (model + provider config with the
 // decrypted key, prompt, tools), relays executor frames to the conversation stream in the
@@ -29,13 +32,14 @@ export interface ActiveRun {
 }
 // The server half of a remote tool (POST /api/machine/tool/[stepId] in the original): runs a call
 // for the step that made it and answers with text; a thrown error becomes the `{error}` reply.
-export type ToolHandler = (name: string, params: unknown) => Promise<string>;
+export type ToolHandler = (name: string, params: unknown) => Promise<string | { text: string; endTurn?: boolean }>;
 interface Pending {
   run: ActiveRun;
   cancelled?: boolean;
   onDone: (result: ExecutorDone) => void | Promise<void>;
   onTool?: ToolHandler;
   cleanup?: () => Promise<void>;
+  started?: boolean; finishing?: boolean; done?: boolean; finished?: Promise<void>; finish?: () => void;
 }
 interface DispatchOptions { onTool?: ToolHandler; prepare?: () => Promise<void>; cleanup?: () => Promise<void> }
 interface RunState {
@@ -48,6 +52,7 @@ interface RunState {
   runtimeError?: string;
   workerReady?: boolean;
   listeners?: Set<() => void>;
+  retracts?: Map<string, (removed: boolean) => void>;
 }
 declare global { var __taskhiveRuns: RunState | undefined; }
 const state = (): RunState => globalThis.__taskhiveRuns ??= { child: null, ready: null, pending: new Map(), streams: new Map(), settling: new Set() };
@@ -129,6 +134,14 @@ function spawnExecutor(): Promise<ChildProcess> {
     child.on('message', (raw: unknown) => {
       const message = raw as ExecutorOutbound;
       if (message.type === 'ready') { clearTimeout(readyTimer); child.off('exit', onEarlyExit); state().runtimeError = undefined; state().workerReady = true; runtimeChanged(); ready(child); return; }
+      if (message.type === 'idle') {
+        const pending = state().pending.get(message.stepId);
+        const queued = pending && !pending.cancelled && !pending.finishing ? queuedForRun(message.stepId) : [];
+        if (pending && queued.length) { for (const entry of queued) child.send({ type: 'steer', stepId: message.stepId, entry }); child.send({ type: 'settle', stepId: message.stepId, decision: 'continue' }); }
+        else { if (pending) pending.finishing = true; child.send({ type: 'settle', stepId: message.stepId, decision: 'finish' }); }
+      }
+      if (message.type === 'steer_delivered') deliverSteer(message.stepId, message.messageId);
+      if (message.type === 'steer_retracted') state().retracts?.get(message.requestId)?.(message.removed);
       if (message.type === 'frame') onFrame(message.stepId, message.frame);
       if (message.type === 'tool_call') void onToolCall(child, message);
       if (message.type === 'done') onDone(message.stepId, message.result);
@@ -203,11 +216,12 @@ function onFrame(stepId: string, frame: ExecutorFrame): void {
 // A call is honoured only while its step is in flight, and only by that step's own handler: the
 // step id is the scope (the original's machine-tool-relay caller check), never the params.
 async function onToolCall(child: ChildProcess, call: Extract<ExecutorOutbound, { type: 'tool_call' }>): Promise<void> {
-  const handler = state().pending.get(call.stepId)?.onTool;
-  let reply: { ok: boolean; text: string };
+  const pending = state().pending.get(call.stepId);
+  const handler = pending && !pending.finishing ? pending.onTool : undefined;
+  let reply: { ok: boolean; text: string; endTurn?: boolean };
   if (!handler) reply = { ok: false, text: `${call.name} is not available: this turn has ended.` };
   else {
-    try { reply = { ok: true, text: await handler(call.name, call.params) }; }
+    try { const result = await handler(call.name, call.params); reply = { ok: true, ...(typeof result === 'string' ? { text: result } : result) }; }
     catch (error) { reply = { ok: false, text: error instanceof Error ? error.message : String(error) }; }
   }
   if (child.connected) child.send({ type: 'tool_result', callId: call.callId, ...reply });
@@ -215,12 +229,31 @@ async function onToolCall(child: ChildProcess, call: Extract<ExecutorOutbound, {
 
 function onDone(stepId: string, result: ExecutorDone): void {
   const pending = state().pending.get(stepId);
-  if (!pending) return;
-  state().pending.delete(stepId); runtimeChanged();
+  // `finishing` is set when the executor reports idle so late steering is sealed before
+  // the settle acknowledgement arrives. The subsequent done frame still owns persistence;
+  // use a separate marker to ignore only duplicate done frames.
+  if (!pending || pending.done) return;
+  pending.done = true;
+  pending.finishing = true; runtimeChanged();
   // A stop accepted before the done frame wins even if the model already finished locally.
   if (pending.cancelled) result = { ...result, cancelled: true };
   const completion = Promise.resolve().then(async () => {
-    try { await pending.onDone(result); } finally { await pending.cleanup?.(); }
+    try { await pending.onDone(result); } finally {
+      try {
+        const queued = queuedForRun(stepId);
+        for (const entry of queued) {
+          const exists = store().get<Row>('builds', entry.conversationId) ?? store().get<Row>('threads', entry.conversationId);
+          if (!exists) store().delete('steers', entry.id);
+        }
+        const held = holdSteers(stepId, result.cancelled ? 'run_cancelled' : result.error ?? 'turn_ended');
+        for (const entry of held) emit(entry.conversationId, { type: 'steer_pending', ...wireSteer(entry) });
+      } finally {
+        // The outcome is persisted, so the conversation is free for its next turn now; scratch
+        // cleanup (per-run review/merge checkouts) finishes inside `settling`, which shutdown awaits.
+        state().pending.delete(stepId); runtimeChanged(); pending.finish?.();
+        await pending.cleanup?.();
+      }
+    }
   }).catch(error => {
     console.error('[TaskHive run result]', error instanceof Error ? error.message : 'persist_failed');
   }).finally(() => state().settling.delete(completion));
@@ -231,7 +264,8 @@ export async function settleRuns(): Promise<void> { await Promise.all([...state(
 
 // Dispatch one step; `onDone` persists the outcome.
 export async function dispatch(step: ExecutorStep, run: ActiveRun, onDoneHandler: (result: ExecutorDone) => void | Promise<void>, options: DispatchOptions = {}): Promise<void> {
-  state().pending.set(step.stepId, { run, onDone: onDoneHandler, onTool: options.onTool, cleanup: options.cleanup }); runtimeChanged();
+  let finish!: () => void; const finished = new Promise<void>(resolve => { finish = resolve; });
+  state().pending.set(step.stepId, { run, onDone: onDoneHandler, onTool: options.onTool, cleanup: options.cleanup, finished, finish }); runtimeChanged();
   try {
     if (options.prepare) {
       const preparing = options.prepare();
@@ -243,7 +277,9 @@ export async function dispatch(step: ExecutorStep, run: ActiveRun, onDoneHandler
     const child = await executor();
     if (!state().pending.has(step.stepId)) return;
     if (state().pending.get(step.stepId)?.cancelled) { onDone(step.stepId, { text: '', cancelled: true, durationMs: 0 }); return; }
+    state().pending.get(step.stepId)!.started = true;
     child.send({ type: 'run', step });
+    for (const entry of queuedForRun(step.stepId)) child.send({ type: 'steer', stepId: step.stepId, entry });
   } catch (error) {
     onDone(step.stepId, { text: '', error: error instanceof Error ? error.message : 'executor_unavailable', durationMs: 0 });
   }
@@ -253,9 +289,71 @@ export function cancelConversationRun(conversationId: string): boolean {
   const run = activeRunOf(conversationId);
   if (!run) return false;
   const pending = state().pending.get(run.id);
+  if (pending?.finishing) return false;
   if (pending) pending.cancelled = true;
   state().child?.send({ type: 'cancel', stepId: run.id });
   return true;
+}
+
+// Returns null once the target turn is sealed, so the caller can use its normal next-turn path.
+export async function enqueueSteer(conversationId: string, body: Record<string, any>): Promise<{ messageId: string; createdAt: number } | null> {
+  const run = activeRunOf(conversationId); if (!run) return null;
+  const pending = state().pending.get(run.id)!;
+  if (body.runId != null && body.runId !== run.id) throw new RunError(409, 'run_view_outdated');
+  if (pending.cancelled || runsStopping()) throw new RunError(409, 'steer_unavailable');
+  if (pending.finishing) { await pending.finished; return null; }
+  const content = typeof body.content === 'string' ? body.content.trim() : '';
+  if (!content || content.length > 100000) throw new RunError(400, 'invalid_content');
+  if (body.interrupt !== undefined && typeof body.interrupt !== 'boolean') throw new RunError(400, 'invalid_interrupt');
+  if (body.clientMessageId != null && (typeof body.clientMessageId !== 'string' || !/^[\w-]{1,80}$/.test(body.clientMessageId))) throw new RunError(400, 'invalid_clientMessageId');
+  const id = `${conversationId}:steer-${body.clientMessageId ?? crypto.randomUUID()}`;
+  const existing = store().get<SteerEntry>('steers', id);
+  if (existing) { if (existing.content !== content || existing.status === 'retracted') throw new RunError(409, 'duplicate_message'); return { messageId: existing.id, createdAt: existing.createdAt }; }
+  if (pendingSteers(conversationId).length >= 20) throw new RunError(409, 'steer_queue_full');
+  const lastCreatedAt = store().list<SteerEntry>('steers').filter(item => item.conversationId === conversationId).reduce((latest, item) => Math.max(latest, item.createdAt), 0);
+  const entry: SteerEntry = { id, conversationId, runId: run.id, content, createdAt: Math.max(Date.now(), lastCreatedAt + 1), interrupt: body.interrupt === true, status: 'queued' };
+  store().transaction(() => store().put('steers', entry));
+  emit(conversationId, { type: 'steer_pending', ...wireSteer(entry) });
+  if (pending.started && state().child?.connected) state().child!.send({ type: 'steer', stepId: run.id, entry });
+  return { messageId: id, createdAt: entry.createdAt };
+}
+function deliverSteer(runId: string, messageId: string): void {
+  const row = store().get<SteerEntry>('steers', messageId); const pending = state().pending.get(runId);
+  if (!row || row.runId !== runId || row.status !== 'queued' || !pending || pending.finishing) return;
+  const parent = store().get<Row>('builds', row.conversationId) ?? store().get<Row>('threads', row.conversationId);
+  if (!parent || (parent.todoId && store().get<Row>('todos', parent.todoId)?.latestBuildId !== parent.id)) return;
+  const latestDelivered = store().list<SteerEntry>('steers').filter(item => item.conversationId === row.conversationId && item.status === 'delivered').reduce((latest, item) => Math.max(latest, item.deliveredAt ?? 0), 0);
+  const deliveredAt = Math.max(Date.now(), latestDelivered + 1);
+  store().transaction(() => {
+    store().put('steers', { ...row, status: 'delivered', deliveredAt });
+    store().put('messages', { id: row.id, buildId: row.conversationId, conversationId: row.conversationId, role: 'user', origin: 'steer', runId, phase: pending.run.phase, content: row.content, createdAt: deliveredAt });
+  });
+  emit(row.conversationId, { type: 'steer', messageId, runId, content: row.content, phase: pending.run.phase, createdAt: deliveredAt });
+}
+export async function retractSteer(conversationId: string, messageId: string): Promise<{ ok: true }> {
+  let row = store().get<SteerEntry>('steers', messageId);
+  if (!row || row.conversationId !== conversationId) throw new RunError(404, 'steer_not_found');
+  if (row.status === 'delivered') throw new RunError(410, 'steer_delivered');
+  if (row.status === 'retracted') return { ok: true };
+  const pending = state().pending.get(row.runId);
+  if (pending?.finishing) {
+    await pending.finished;
+    row = store().get<SteerEntry>('steers', messageId);
+    if (!row || row.status === 'retracted') return { ok: true };
+    if (row.status === 'delivered') throw new RunError(410, 'steer_delivered');
+  }
+  if (row.status === 'queued' && pending?.started && state().child?.connected) {
+    const requestId = crypto.randomUUID(); const retracts = state().retracts ??= new Map();
+    const removed = await new Promise<boolean>((resolve, reject) => {
+      const timer = setTimeout(() => { retracts.delete(requestId); reject(new RunError(503, 'steer_retract_failed')); }, 5000);
+      retracts.set(requestId, (value: boolean) => { clearTimeout(timer); retracts.delete(requestId); resolve(value); });
+      state().child!.send({ type: 'steer_retract', stepId: row.runId, messageId, requestId });
+    });
+    if (!removed) throw new RunError(410, 'steer_delivered');
+  }
+  store().transaction(() => store().put('steers', { ...row, status: 'retracted' }));
+  emit(conversationId, { type: 'steer_retract', messageId });
+  return { ok: true };
 }
 
 // ── Model configuration ──────────────────────────────────────────────────────────────────────
@@ -288,23 +386,32 @@ export interface ChiefTurnInput {
   clientMessageId?: string;
   agent: Row;
   onFinished: (thread: Row) => void;
+  onDocument?: (doc: Row) => void;
+  questionAnswer?: PreparedAnswer;
   machineId?: string | null;
   toolset: { prompt: string; defs: RemoteToolDef[]; onTool: ToolHandler };
 }
 
-export function startChiefTurn({ teamId, thread, content, clientMessageId, agent, onFinished, toolset, machineId }: ChiefTurnInput): { runId: string } {
+export function startChiefTurn({ teamId, thread, content, clientMessageId, agent, onFinished, toolset, machineId, questionAnswer, onDocument }: ChiefTurnInput): { runId: string } {
+  if (runsStopping()) throw new RunError(503, 'executor_unavailable');
   if (activeRunOf(thread.id)) throw new RunError(409, 'run_active');
   const model = modelConfigFor(teamId, agent);
   const now = Date.now();
   const userMessageId = clientMessageId ? `${thread.id}:${clientMessageId}` : `${thread.id}:u-${now}`;
   const runId = `run-${crypto.randomUUID()}`;
   const runAgent = { agentId: agent.id, provider: model.agent.provider, modelId: model.agent.modelId, ...(model.agent.thinkingLevel ? { thinkingLevel: model.agent.thinkingLevel } : {}) };
-  store().put('messages', { id: userMessageId, conversationId: thread.id, buildId: thread.id, role: 'user', content, phase: 'chief', createdAt: now });
+  if (store().get('messages', userMessageId)) throw new RunError(409, 'duplicate_message');
+  store().transaction(() => {
+    if (questionAnswer) commitQuestionAnswer(questionAnswer, runId);
+    store().put('messages', { id: userMessageId, conversationId: thread.id, buildId: thread.id, role: 'user', content, phase: 'chief', createdAt: now, ...(questionAnswer ? { origin: 'answer' } : {}) });
+  });
+  if (questionAnswer) onDocument?.(store().get<Row>('documents', questionAnswer.doc.id)!);
   const run: ActiveRun = { id: runId, conversationId: thread.id, text: '', phase: 'chief', agent: runAgent, machineId, createdAt: now + 1 };
   emit(thread.id, {
     type: 'step_start', assistantMessageId: runId, messagePhase: 'chief',
     userMessageId, userPhase: 'chief', userText: content, userCreatedAt: now, assistantCreatedAt: run.createdAt, agent: runAgent,
   });
+  const questions = questionToolset({ teamId, conversationId: thread.id, runId, agentId: agent.id, scope: 'chief', phase: 'chief', publish: (_team, _type, doc) => onDocument?.(doc) });
   const chiefDir = join(store().dataDir, 'chief', teamId);
   const step: ExecutorStep = {
     stepId: runId,
@@ -314,9 +421,9 @@ export function startChiefTurn({ teamId, thread, content, clientMessageId, agent
     sessionDir: join(store().dataDir, 'pi', 'sessions', thread.id),
     persistent: true,
     prompt: content,
-    appendSystemPrompt: toolset.prompt,
+    appendSystemPrompt: `${toolset.prompt}\n${QUESTION_PROMPT}`,
     tools: [],
-    remoteTools: toolset.defs,
+    remoteTools: [...toolset.defs, ...questions.defs],
     ...model,
   };
   void dispatch(step, run, result => {
@@ -324,7 +431,7 @@ export function startChiefTurn({ teamId, thread, content, clientMessageId, agent
     const stopReason = result.cancelled ? 'cancelled' : result.stopReason === 'length' ? 'length' : result.stopError && result.text ? 'error' : undefined;
     store().put('messages', {
       id: runId, conversationId: thread.id, buildId: thread.id, role: 'assistant',
-      content: failed && !result.text ? result.error : result.text,
+      content: withQuestionRefs(failed && !result.text ? result.error! : result.text, questionIds(runId)),
       phase: 'chief', agent: runAgent, createdAt: run.createdAt, durationMs: result.durationMs,
       ...(failed ? { isError: true } : {}),
       ...(stopReason ? { stopReason } : {}),
@@ -338,7 +445,7 @@ export function startChiefTurn({ teamId, thread, content, clientMessageId, agent
     }
     if (failed) emit(thread.id, { type: 'failed', messageId: runId, error: result.error, durationMs: result.durationMs });
     else emit(thread.id, { type: 'state', messageId: runId, durationMs: result.durationMs, ...(stopReason ? { stopReason } : {}) });
-  }, { onTool: toolset.onTool });
+  }, { onTool: (name, params) => ['ask_user', 'close_question'].includes(name) ? questions.onTool(name, params) : toolset.onTool(name, params) });
   return { runId };
 }
 
@@ -348,5 +455,6 @@ export function recordUsage(teamId: string, agent: { provider: string; modelId: 
 }
 
 export function messagesOf(conversationId: string): Row[] {
-  return store().list<Row>('messages').filter(row => row.conversationId === conversationId).sort((a, b) => a.createdAt - b.createdAt);
+  const delivered = store().list<SteerEntry>('steers').filter(s => s.conversationId === conversationId && s.status === 'delivered');
+  return store().list<Row>('messages').filter(row => row.conversationId === conversationId).map(row => row.role === 'assistant' ? { ...row, sortAt: Math.max(row.createdAt, ...delivered.filter(s => s.runId === row.id).map(s => (s.deliveredAt ?? s.createdAt) + 1)) } : row).sort((a, b) => (a.sortAt ?? a.createdAt) - (b.sortAt ?? b.createdAt) || a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 }

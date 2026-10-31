@@ -1,3 +1,5 @@
+import { QUESTION_PROMPT, questionToolset, questionIds, prepareQuestionAnswer, commitQuestionAnswer, recoverQuestionRefs, type PreparedAnswer } from './questions';
+import { withQuestionRefs } from '../../packages/types/src/question';
 import { selectMachine } from './machines';
 // Todo builds on the original contracts: POST /api/projects/:p/builds (module 1163), build steps
 // confirm / revision / retry and stop (module 1164), merge, and the todo phase actions (module
@@ -184,7 +186,7 @@ async function prepare(buildId: string, withPlan: boolean, reused: Row | undefin
 // ── Turns ──────────────────────────────────────────────────────────────────────────────────────
 const PLAN_APPEND = 'You are planning a local coding task. Inspect the repository with read-only tools. Write the concrete Markdown implementation plan, including verification steps, inside one <plan>…</plan> block; text outside the block is your chat reply. When you only answer a question without revising the plan, leave the block out. Do not change files. Answer in the language of the task.';
 const IMPLEMENT_APPEND = 'Implement the user-confirmed task in the current isolated worktree. Use read, edit, write and bash as needed, verify the changes, and report actual results and limitations. Keep all file changes inside this worktree. Do not push, merge, switch branches or modify other worktrees. Your changes are committed for you when the turn ends; you may end the reply with <commit_message>type: subject</commit_message> (Conventional Commits) to name that commit. Answer in the language of the task.';
-type Anchor = ({ userText: string; userMessageId: string; origin?: string } | { system: SystemMessagePayload }) & { triggerBy?: 'chief' };
+type Anchor = ({ userText: string; userMessageId: string; origin?: string } | { system: SystemMessagePayload }) & { triggerBy?: 'chief'; question?: PreparedAnswer };
 
 function launch(buildId: string, kind: ProducingStepKind, prompt: string, anchor: Anchor, publish: Publish): string {
   if (runsStopping()) throw new RunError(503, 'executor_unavailable');
@@ -204,19 +206,23 @@ function launch(buildId: string, kind: ProducingStepKind, prompt: string, anchor
     createdAt: now, startedAt: now, phase: kind, startSha: build.headSha ?? build.baseSha, prompt, teamId: todo.teamId, triggerSource: build.triggerSource };
   let notice: Row | undefined;
   const { todo: updatedTodo, build: updatedBuild } = store().transaction(() => {
+    if (anchor.question) commitQuestionAnswer(anchor.question, runId);
     if ('userText' in anchor) store().put('messages', { id: anchor.userMessageId, conversationId: buildId, buildId, role: 'user', content: anchor.userText, phase: kind, createdAt: now, ...(anchor.origin ? { origin: anchor.origin } : {}), ...triggeredBy(anchor.triggerBy) });
     else notice = systemMessage(build, kind, anchor.system, `${runId}:system`, triggeredBy(anchor.triggerBy));
     const next = put('builds', build, { machineId, runs: [...build.runs, turn], errorMessage: null });
     return { build: next, todo: saveTodo(todo, { phase: STEP_DEF[kind].phase.busy }) };
   });
   publishBoth(publish, updatedTodo, updatedBuild);
+  if (anchor.question) publish(todo.teamId, 'document', get('documents', anchor.question.doc.id));
   const run: ActiveRun = { id: runId, conversationId: buildId, text: '', phase: kind, agent: metadata, machineId, createdAt: now + 1 };
+  const questions = questionToolset({ teamId: todo.teamId, conversationId: buildId, runId, agentId: agent.id, scope: 'build', phase: kind, todoId: todo.id, publish });
   const step: ExecutorStep = {
     stepId: runId, conversationId: buildId, cwd: build.worktreePath,
     agentDir: join(store().dataDir, 'pi'), sessionDir: join(store().dataDir, 'pi', 'sessions', buildId, track),
     persistent: true, prompt,
     ...(agent.description ? { systemPrompt: `You are ${agent.displayName}.\n${agent.description}` } : {}),
-    appendSystemPrompt: track === 'plan' ? PLAN_APPEND : IMPLEMENT_APPEND,
+    appendSystemPrompt: `${track === 'plan' ? PLAN_APPEND : IMPLEMENT_APPEND}\n${QUESTION_PROMPT}`,
+    remoteTools: questions.defs,
     tools: track === 'plan' ? ['read', 'grep', 'find', 'ls'] : ['read', 'edit', 'write', 'bash', 'grep', 'find', 'ls'],
     ...model,
   };
@@ -224,7 +230,7 @@ function launch(buildId: string, kind: ProducingStepKind, prompt: string, anchor
   emit(buildId, { type: 'step_start', assistantMessageId: runId, messagePhase: kind, userPhase: kind, assistantCreatedAt: run.createdAt, agent: metadata,
     ...('userText' in anchor ? { userMessageId, userText: anchor.userText, userCreatedAt: now, ...(anchor.origin ? { origin: anchor.origin } : {}) } : { systemMessage: notice }) });
   // dispatch registers synchronously before yielding, closing double-confirm/start races.
-  void dispatch(step, run, result => finish(buildId, run, kind, metadata, result, publish));
+  void dispatch(step, run, result => finish(buildId, run, kind, metadata, result, publish), { onTool: questions.onTool });
   return runId;
 }
 
@@ -342,8 +348,8 @@ async function finish(buildId: string, run: ActiveRun, kind: ProducingStepKind, 
   if (track === 'plan' && !cancelled && !error) {
     ({ reply, plan } = parsePlanOutput(result.text));
     // Local fallback: a first plan turn whose model ignored the <plan> tag still yields its plan.
-    if (!plan && !before.planDocId) { plan = result.text.trim() || undefined; reply = ''; }
-    if (!plan && !before.planDocId) error = 'empty_plan';
+    if (!plan && !before.planDocId && !questionIds(run.id).length) { plan = result.text.trim() || undefined; reply = ''; }
+    if (!plan && !before.planDocId && !questionIds(run.id).length) error = 'empty_plan';
   }
   let checkpoint: { sha?: string; error?: string } | undefined;
   let identity: Awaited<ReturnType<typeof changesIdentity>> | undefined;
@@ -374,7 +380,7 @@ async function finish(buildId: string, run: ActiveRun, kind: ProducingStepKind, 
         changesSummary: identity.changesSummary, diffHash: identity.diffHash, headSha: checkpoint!.sha, baseSha: current.baseSha });
     }
     const content = track === 'plan' && !cancelled ? planMessageContent(reply, plan ? planDocId : undefined) : reply;
-    store().put('messages', { id: run.id, conversationId: buildId, buildId, role: 'assistant', content: content || error || '', phase: kind, agent, createdAt: run.createdAt, durationMs: result.durationMs,
+    store().put('messages', { id: run.id, conversationId: buildId, buildId, role: 'assistant', content: withQuestionRefs(content || error || '', questionIds(run.id)), phase: kind, agent, createdAt: run.createdAt, durationMs: result.durationMs,
       ...(error ? { isError: true } : {}), ...(stopReason ? { stopReason } : {}), ...(stopReason === 'error' && result.stopError ? { stopError: result.stopError } : {}), ...(cancelled && run.cancelledBy ? { cancelledBy: run.cancelledBy } : {}) });
     if (result.usage) recordUsage(current.teamId, agent, result.usage);
     const build = put('builds', current, {
@@ -396,6 +402,20 @@ async function finish(buildId: string, run: ActiveRun, kind: ProducingStepKind, 
   else emit(buildId, { type: 'state', messageId: run.id, durationMs: result.durationMs, ...(stopReason ? { stopReason } : {}), ...(cancelled && run.cancelledBy ? { cancelledBy: run.cancelledBy } : {}) });
 }
 
+// A message that reaches the server just after the worker sealed its turn becomes a normal
+// next turn on the existing track. It never confirms a plan, merges, or changes the tool scope.
+export function resumeSteer(buildId: string, body: Body, publish: Publish): { ok: true; runId: string } {
+  const { build, todo } = liveBuild(buildId);
+  if (!['confirm', 'review', 'failed'].includes(todo.phase) || activeRunOf(buildId) || merging().has(buildId)) throw new RunError(409, 'steer_unavailable');
+  if (body.runId != null && build.runs.at(-1)?.id !== body.runId) throw new RunError(409, 'run_view_outdated');
+  const content = typeof body.content === 'string' ? body.content.trim() : '';
+  if (!content || content.length > 100000) throw new RunError(400, 'invalid_content');
+  const track = todo.phase === 'confirm' || (todo.phase === 'failed' && build.runs.at(-1)?.phase.startsWith('plan')) ? 'plan' : 'implement';
+  const id = buildUserMessageId(buildId, body.clientMessageId ?? `u-${crypto.randomUUID()}`);
+  if (store().get('messages', id)) throw new RunError(409, 'duplicate_message');
+  return { ok: true, runId: launch(buildId, track === 'plan' ? 'plan_revision' : 'implement_revision', content, { userText: content, userMessageId: id }, publish) };
+}
+
 // ── POST /api/builds/:b/steps (module 1164; actions at entry:137440, 169665, 208824, 210244, 210699) ──
 export function postBuildStep(buildId: string, body: Body, publish: Publish, by?: ActingAgent): { ok: true; runId: string } {
   const { build, todo } = liveBuild(buildId);
@@ -413,16 +433,19 @@ export function postBuildStep(buildId: string, body: Body, publish: Publish, by?
   if (action === 'revision') {
     const side = body.side;
     if (side !== 'plan' && side !== 'implement') throw new RunError(400, 'invalid_side');
-    if (revisionSideForPhase(todo.phase) !== side) throw new RunError(409, 'todo_phase_conflict');
-    const feedback = typeof body.feedback === 'string' ? body.feedback.trim() : '';
+    const answer = body.questionAnswer !== undefined ? prepareQuestionAnswer(todo.teamId, build.id, body.questionAnswer) : undefined;
+    if (answer && (answer.doc.questionScope !== 'build' || answer.doc.answerSide !== side)) throw new RunError(409, 'question_unavailable');
+    const answerPhase = answer && (todo.phase === (side === 'plan' ? 'confirm' : 'review') || todo.phase === 'failed');
+    if (!(answer ? answerPhase : revisionSideForPhase(todo.phase) === side)) throw new RunError(409, 'todo_phase_conflict');
+    const feedback = answer ? answer.content : typeof body.feedback === 'string' ? body.feedback.trim() : '';
     if (!feedback || feedback.length > 1000000) throw new RunError(400, 'invalid_feedback');
     if (body.clientMessageId !== undefined && !(typeof body.clientMessageId === 'string' && /^[\w-]{1,80}$/.test(body.clientMessageId))) throw new RunError(400, 'invalid_clientMessageId');
     assertViewed(body, side === 'plan' ? 'planDocId' : 'changesDocId', build);
-    const userMessageId = buildUserMessageId(build.id, body.clientMessageId ?? `u-${crypto.randomUUID()}`);
+    const userMessageId = buildUserMessageId(build.id, answer ? `answer-${answer.doc.id}` : body.clientMessageId ?? `u-${crypto.randomUUID()}`);
     // A resent request with the same client id is the same message; never start a second turn.
     if (store().get('messages', userMessageId)) throw new RunError(409, 'duplicate_message');
     const kind = side === 'plan' ? 'plan_revision' : 'implement_revision';
-    return { ok: true, runId: launch(build.id, kind, feedback, { userText: feedback, userMessageId, ...(body.origin === 'chief' ? { origin: 'chief' } : {}) }, publish) };
+    return { ok: true, runId: launch(build.id, kind, feedback, { userText: feedback, userMessageId, ...(answer ? { origin: 'answer', question: answer } : body.origin === 'chief' ? { origin: 'chief' } : {}) }, publish) };
   }
   if (action === 'retry') {
     const lastReview = build.runs.at(-1);
@@ -637,6 +660,7 @@ export function todoAction(todoId: string, action: string, publish: Publish, by?
     if (build && activeRunOf(build.id)) { const run = activeRunOf(build.id)!; run.cancelledBy = actor(); cancelConversationRun(build.id); }
     next = store().transaction(() => {
       for (const row of buildsOf(todo.id)) {
+        for (const steer of store().list<Row>('steers').filter(item => item.conversationId === row.id)) store().delete('steers', steer.id);
         for (const message of store().list<Row>('messages').filter(m => m.conversationId === row.id)) store().delete('messages', message.id);
         for (const doc of store().list<Row>('documents').filter(d => d.buildId === row.id)) store().delete('documents', doc.id);
         store().delete('builds', row.id);
@@ -718,4 +742,5 @@ export async function recoverWorkspaceDiffs(): Promise<void> {
       if (todo) saveTodo(todo, {});
     });
   }
+  recoverQuestionRefs();
 }

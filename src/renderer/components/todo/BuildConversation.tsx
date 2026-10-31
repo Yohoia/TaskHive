@@ -1,3 +1,4 @@
+import { DocumentCard } from './DocumentCard';
 import { MachinePickList } from '../chief/ChiefAgentCard';
 import { useMachines } from '../../lib/machines';
 // A Build's conversation, after the original's BuildConversation (entry module 1614) and
@@ -10,15 +11,13 @@ import { useMachines } from '../../lib/machines';
 // document. A past run renders read-only with the history note.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, Text, TextInput, View } from 'react-native';
-import { useRouter } from 'expo-router';
 import Svg, { Circle, G, Path } from 'react-native-svg';
 import { BUSY_PHASES, type Todo } from '../../../../packages/types/src/todo';
-import { markdownExcerpt } from '../../../../packages/core/src/markdownExcerpt';
 import { api } from '../../lib/api';
 import { localizeApiError } from '../../lib/apiErrors';
 import {
-  agentPhaseForTodo, cancelBuildStep, documentLabel, gateForPhase, isBuildSuperseded, parseDocMarkers, postBuildStep,
-  refreshBuild, revisionSideForPhase, stripDocMarkers, useDocument, useLiveBuild,
+  agentPhaseForTodo, cancelBuildStep, gateForPhase, isBuildSuperseded, parseDocMarkers, postBuildStep,
+  refreshBuild, revisionSideForPhase, stripDocMarkers, useLiveBuild,
 } from '../../lib/builds';
 import { useConversation, type LiveTurn } from '../../lib/conversation';
 import { useT, type TKey, type Translate } from '../../lib/i18n';
@@ -32,6 +31,7 @@ import { ActorAvatar } from './ActorAvatar';
 import { PickList } from './Assignment';
 import { StopConfirm } from './RunDialogs';
 import { SpecMarkdown } from './SpecMarkdown';
+import { SteerQueue } from '../chat/SteerQueue';
 
 const COLUMN = { width: '100%' as const, maxWidth: 768, alignSelf: 'center' as const };
 
@@ -70,36 +70,9 @@ function failedTurnId(messages: ChatMessage[]): string | null {
   return last && last.role === 'assistant' && last.isError && last.stopReason !== 'cancelled' ? last.id : null;
 }
 
-function DocumentCard({ id, onOpen }: { id: string; onOpen?: (docId: string) => void }) {
-  const { t } = useT();
-  const router = useRouter();
-  const { doc, notFound } = useDocument(id);
-  if (!doc && !notFound) {
-    return (
-      <View className="gap-1.5 rounded-lg py-1.5">
-        <View className="h-2.5 w-full animate-pulse rounded bg-surface-tertiary" />
-        <View className="h-2.5 w-3/5 animate-pulse rounded bg-surface-tertiary" />
-      </View>
-    );
-  }
-  const excerpt = markdownExcerpt(doc?.content ?? '');
-  return (
-    <Pressable
-      accessibilityRole="link"
-      onPress={() => (onOpen ? onOpen(id) : router.push({ pathname: '/document/[docId]', params: doc ? { docId: id, kind: doc.kind } : { docId: id } }))}
-      className="rounded-lg py-1.5 hover:bg-surface-hover"
-    >
-      <View className="flex-row items-center gap-1.5">
-        <Icon name="document" size={13} className="text-content-secondary" />
-        <Text className="flex-1 text-xs font-medium text-content-secondary" numberOfLines={1}>{documentLabel(t, doc)}</Text>
-        <Icon name="arrowUpRight" size={12} className="text-content-dim" />
-      </View>
-      <Text className="mt-1.5 text-xs leading-5 text-content-tertiary" numberOfLines={2}>{notFound ? t('document.not_found') : excerpt || t('document.plan')}</Text>
-    </Pressable>
-  );
-}
 
-function MessageRow({ message, actorOf, onDocOpen, retry }: {
+function MessageRow({ message, actorOf, onDocOpen, retry, conversationId, turnBusy }: {
+  conversationId: string; turnBusy?: boolean;
   message: ChatMessage; actorOf: (message: ChatMessage) => Actor | null; onDocOpen?: (docId: string) => void;
   retry?: { loading: boolean; onRetry: () => void };
 }) {
@@ -130,11 +103,13 @@ function MessageRow({ message, actorOf, onDocOpen, retry }: {
         {message.phase === 'plan_review' || message.phase === 'implement_review' ? <Text className="mb-1 text-[11px] font-medium text-content-secondary">{t('build.call_ai_review')} · {actorOf(message)?.displayName ?? message.agent?.agentId}</Text> : null}
         {user ? (
           <View className="max-w-full self-start rounded-lg rounded-tl-sm bg-surface-secondary px-3 py-2">
+            {message.origin === 'steer' ? <Text className="mb-1 text-[10px] font-medium text-content-tertiary">{t('chat.steer_bubble')}</Text> : null}
             <Text selectable className="text-sm leading-6 text-content">{text}</Text>
           </View>
         ) : message.isError ? (
           <View className="flex-row flex-wrap items-center gap-1 self-start rounded-lg border border-danger/30 bg-danger/5 px-3 py-2">
-            <Text selectable className="text-sm leading-6 text-danger">{text || t('common.failed')}</Text>
+            <Text selectable className="text-sm leading-6 text-danger">{body || t('common.failed')}</Text>
+            {docs.map(id => <DocumentCard key={id} id={id} onOpen={onDocOpen} conversationId={conversationId} turnBusy={turnBusy} />)}
             {retry ? (
               <Pressable accessibilityRole="button" disabled={retry.loading} onPress={retry.onRetry} className={`ml-0.5 rounded-md px-1.5 py-0.5 hover:bg-surface-secondary ${retry.loading ? 'opacity-50' : ''}`}>
                 <Text className="text-[11px] font-medium text-indigo-500 dark:text-indigo-400">{t('common.retry')}</Text>
@@ -145,7 +120,7 @@ function MessageRow({ message, actorOf, onDocOpen, retry }: {
           <View className="gap-1 pt-0.5">
             {body ? <SpecMarkdown content={body} /> : null}
             {message.phase === 'merge' && message.mergeStatus === 'resolved' ? <Text className="text-xs text-indigo-500">{t('merge_resolution_ready')}</Text> : null}
-            {docs.map(id => <DocumentCard key={id} id={id} onOpen={onDocOpen} />)}
+            {docs.map(id => <DocumentCard key={id} id={id} onOpen={onDocOpen} conversationId={conversationId} turnBusy={turnBusy} />)}
             {cut ? <Text className="text-xs text-content-tertiary">{cut}</Text> : null}
           </View>
         )}
@@ -291,7 +266,7 @@ export function BuildConversation({ buildId, todo, onDocOpen }: { buildId: strin
   const build = useLiveBuild(buildId);
   const actorOf = useActorOf(todo);
   const onTurnEnd = useCallback(() => { void refreshBuild(buildId).catch(() => {}); }, [buildId]);
-  const { messages, live, submit } = useConversation(null, buildId, { onTurnEnd });
+  const { messages, live, steerPending, sendSteer, retractSteer, submit } = useConversation(null, buildId, { onTurnEnd });
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [retrying, setRetrying] = useState(false);
@@ -308,18 +283,23 @@ export function BuildConversation({ buildId, todo, onDocOpen }: { buildId: strin
   const failedMessage = messages?.find(message => message.id === failedId);
   const failedReview = failedMessage?.phase === 'plan_review' || failedMessage?.phase === 'implement_review';
   const retryEnabled = (phase === 'failed' || (failedReview && !!gate && !busy)) && !isBuildSuperseded(todo, buildId);
-  const canSend = !!draft.trim() && !busy;
+  const canSend = !!draft.trim() && !sending && (live ? true : !busy);
+  const steerMode = !!live;
 
-  const send = async () => {
+  const send = async (interrupt = false) => {
     const content = draft.trim();
-    if (!content || busy) return;
-    const revision = side ?? 'implement';
+    if (!content || sending || (!steerMode && busy)) return;
     setSending(true);
     scrollRef.current?.scrollToEnd({ animated: false });
     try {
-      await submit(buildId, content, clientMessageId => postBuildStep(buildId, { action: 'revision', side: revision, feedback: content, clientMessageId }), {
-        phase: revision === 'plan' ? 'plan_revision' : 'implement_revision',
-      });
+      if (steerMode) {
+        await sendSteer(content, interrupt);
+      } else {
+        const revision = side ?? 'implement';
+        await submit(buildId, content, clientMessageId => postBuildStep(buildId, { action: 'revision', side: revision, feedback: content, clientMessageId }), {
+          phase: revision === 'plan' ? 'plan_revision' : 'implement_revision',
+        });
+      }
       setDraft('');
     } catch (error) {
       toast.error(localizeApiError(t, error));
@@ -362,6 +342,7 @@ export function BuildConversation({ buildId, todo, onDocOpen }: { buildId: strin
         <View className="gap-5" style={COLUMN}>
           {messages.filter(message => message.id !== live?.id).map(message => (
             <MessageRow
+              conversationId={buildId} turnBusy={busy}
               key={message.id}
               message={message}
               actorOf={actorOf}
@@ -374,15 +355,16 @@ export function BuildConversation({ buildId, todo, onDocOpen }: { buildId: strin
       </ScrollView>
       {showComposer ? (
         <View className="px-3 pb-3 pt-1" style={COLUMN}>
+          <SteerQueue rows={steerPending} onRetract={messageId => void retractSteer(messageId).catch(error => toast.error(localizeApiError(t, error)))} />
           <View className="flex-row items-end gap-2 rounded-xl border border-line bg-surface-inset px-3 py-2">
-            {canReview ? <AiReviewTrigger buildId={buildId} disabled={busy} planDocId={build?.planDocId} changesDocId={build?.changesDocId} /> : null}
+            {canReview && !steerMode ? <AiReviewTrigger buildId={buildId} disabled={busy} planDocId={build?.planDocId} changesDocId={build?.changesDocId} /> : null}
             <TextInput
               accessibilityLabel={t('build.request_changes')}
               multiline
-              editable={!busy}
+              editable={!sending && (steerMode || !busy)}
               value={draft}
               onChangeText={setDraft}
-              placeholder={t('build.request_changes')}
+              placeholder={t(steerMode ? 'chat.steer_placeholder' : 'build.request_changes')}
               placeholderTextColor="rgb(var(--text-dim) / 1)"
               className="max-h-48 min-h-[24px] min-w-0 flex-1 py-0.5 text-sm leading-5 text-content"
               onKeyPress={event => {
@@ -393,6 +375,12 @@ export function BuildConversation({ buildId, todo, onDocOpen }: { buildId: strin
                 }
               }}
             />
+            {steerMode && live?.tool && canSend ? (
+              <Pressable accessibilityRole="button" accessibilityLabel={t('chat.tool_interrupt')} onPress={() => void send(true)} className="mr-1.5 h-8 flex-row items-center gap-1 rounded-lg px-1.5 active:bg-surface-hover">
+                <Icon name="stop" size={14} className="text-red-500" />
+                <Text className="text-[11px] text-red-500">{t('chat.tool_interrupt')}</Text>
+              </Pressable>
+            ) : null}
             {busy && !sending ? (
               <Pressable
                 accessibilityRole="button"
@@ -438,7 +426,7 @@ export function PastRunConversation({ buildId, runNumber, todo, onDocOpen }: { b
     <View className="min-w-0 flex-1">
       <ScrollView className="flex-1" contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 16, paddingBottom: 16 }}>
         <View className="gap-5" style={COLUMN}>
-          {messages.map(message => <MessageRow key={message.id} message={message} actorOf={actorOf} onDocOpen={onDocOpen} />)}
+          {messages.map(message => <MessageRow conversationId={buildId} key={message.id} message={message} actorOf={actorOf} onDocOpen={onDocOpen} />)}
         </View>
       </ScrollView>
       <View className="px-3 pb-3" style={COLUMN}>

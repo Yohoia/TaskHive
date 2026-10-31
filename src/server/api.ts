@@ -1,3 +1,7 @@
+import { enqueueSteer, retractSteer } from './runs';
+import { pendingSteers, wireSteer } from './steering';
+import { resumeSteer } from './taskRuns';
+import { prepareQuestionAnswer } from './questions';
 import { initializeMachines, closeMachines, localIdentity, listMachines, getMachine, machineView, machineActivity, enrollMachine, activateMachine, updateMachine, removeMachine, forgetMachine, desktopMachineState, selectMachine } from './machines';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
@@ -147,6 +151,25 @@ function chiefData(teamId: string): Body {
   let chief = store().get<Row>('chiefs', teamId);
   if (!chief) chief = store().put('chiefs', { id: teamId, teamId, charter: '', agent: null, machineId: null, compactionModel: null });
   return { chief, agentActor: chief.agent?.agentId ? store().get('agents', chief.agent.agentId) ?? null : null, watches: [], wakes: [] };
+}
+
+function postChiefMessage(teamId: string, thread: Row, body: Body, me: Row): { ok: true; runId: string } {
+const answer = body.questionAnswer !== undefined ? prepareQuestionAnswer(teamId, thread.id, body.questionAnswer) : undefined;
+if (answer && answer.doc.questionScope !== 'chief') throw new ApiError(409, 'question_unavailable');
+const content = answer ? answer.content : typeof body.content === 'string' ? body.content.trim() : '';
+if (!content) throw new ApiError(400, 'invalid_content');
+const chief = chiefData(teamId);
+if (!chief.agentActor) throw new ApiError(409, 'No agent configured for the chief');
+const agent = { ...chief.agentActor, thinkingLevel: chief.chief.agent?.thinkingLevel ?? chief.agentActor.thinkingLevel ?? null };
+const clientMessageId = answer ? `answer-${answer.doc.id}` : typeof body.clientMessageId === 'string' && /^[\w-]{1,80}$/.test(body.clientMessageId) ? body.clientMessageId : undefined;
+// The team tools act for the local user through the chief's agent (chiefTools.ts).
+const toolset = chiefToolset({ teamId, chiefId: chief.chief.id, agent: chief.agentActor, user: me, publish });
+const machineId = selectMachine(teamId, chief.chief.machineId);
+const { runId } = startChiefTurn({ teamId, machineId, thread, content, clientMessageId, agent, toolset, questionAnswer: answer, onDocument: doc => publish(teamId, 'document', doc), onFinished: next => publish(teamId, 'chief_thread', next) });
+const now = Date.now();
+const value = update('threads', thread, { title: thread.title ?? autoTitleFrom(content), lastUserAt: now, activeRun: true, machineId });
+publish(teamId, 'chief_thread', value);
+  return { ok: true, runId };
 }
 
 export async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -349,26 +372,11 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         if (!threadMatch[2] && method === 'PATCH') return json(res, { thread: update('threads', thread, pick(body, ['title', 'briefSeenAt', 'waitingDoneAt'])) });
         if (!threadMatch[2] && method === 'DELETE') {
           if (activeRunOf(thread.id)) throw new ApiError(409, 'run_active');
-          store().transaction(() => { store().delete('threads', thread.id); for (const message of messagesOf(thread.id)) store().delete('messages', message.id); });
+          store().transaction(() => { store().delete('threads', thread.id); for (const message of messagesOf(thread.id)) store().delete('messages', message.id); for (const doc of rows('documents').filter(d => d.buildId === thread.id)) store().delete('documents', doc.id); for (const steer of rows('steers').filter(s => s.conversationId === thread.id)) store().delete('steers', steer.id); });
           return json(res, { ok: true });
         }
         if (threadMatch[2] === 'steps' && method === 'POST') {
-          // A chief turn (module 1140): the user message is stored under the client's optimistic id,
-          // the reply streams on /api/conversations/:id/stream, and the response returns at once.
-          const content = typeof body.content === 'string' ? body.content.trim() : '';
-          if (!content) throw new ApiError(400, 'invalid_content');
-          const chief = chiefData(teamId);
-          if (!chief.agentActor) throw new ApiError(409, 'No agent configured for the chief');
-          const agent = { ...chief.agentActor, thinkingLevel: chief.chief.agent?.thinkingLevel ?? chief.agentActor.thinkingLevel ?? null };
-          const clientMessageId = typeof body.clientMessageId === 'string' && /^[\w-]{1,80}$/.test(body.clientMessageId) ? body.clientMessageId : undefined;
-          // The team tools act for the local user through the chief's agent (chiefTools.ts).
-          const toolset = chiefToolset({ teamId, chiefId: chief.chief.id, agent: chief.agentActor, user: me, publish });
-          const machineId = selectMachine(teamId, chief.chief.machineId);
-          const { runId } = startChiefTurn({ teamId, machineId, thread, content, clientMessageId, agent, toolset, onFinished: next => publish(teamId, 'chief_thread', next) });
-          const now = Date.now();
-          const value = update('threads', thread, { title: thread.title ?? autoTitleFrom(content), lastUserAt: now, activeRun: true, machineId });
-          publish(teamId, 'chief_thread', value);
-          return json(res, { ok: true, runId });
+          return json(res, postChiefMessage(teamId, thread, body, me));
         }
         if (threadMatch[2] === 'steps' && method === 'DELETE') return json(res, { ok: cancelConversationRun(thread.id) });
         throw new ApiError(501, 'runtime_not_connected');
@@ -513,7 +521,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     // Documents (index.ts:2056; module 969 entry:113600–113636, module 1423 entry:171713–171734).
     const documentMatch = path.match(/^\/api\/documents\/([^/]+)(?:\/(versions|diff|diff\/file))?$/);
     if (documentMatch && method === 'GET') {
-      const doc = entity('documents', documentMatch[1]); entity('todos', doc.todoId);
+      const doc = entity('documents', documentMatch[1]);
+      if (doc.questionScope === 'chief') { const owner = entity('threads', doc.buildId); if (owner.teamId !== doc.teamId) throw new ApiError(404, 'document_not_found'); }
+      else entity('todos', doc.todoId);
       const siblings = () => rows('documents').filter(row => row.buildId === doc.buildId && row.kind === doc.kind);
       if (!documentMatch[2]) return json(res, doc);
       if (documentMatch[2] === 'versions') return json(res, { versions: siblings().sort((a, b) => b.version - a.version || b.createdAt - a.createdAt) });
@@ -539,7 +549,22 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         const run = activeRunOf(thread.id);
         const messages = messagesOf(thread.id);
         // ChipRefs (index.ts:3984): the todo:/project:/skill:/doc: markers a list references, in one batch.
-        return json(res, { messages, chips: messageChips(messages, thread.teamId), historyEpoch: thread.historyEpoch ?? 0, steerPending: [], activeRun: run && { id: run.id, text: run.text, phase: run.phase, ...(run.agent ? { agent: run.agent } : {}), ...(run.tool ? { tool: run.tool } : {}), createdAt: run.createdAt }, nextCursor: null });
+        return json(res, { messages, chips: messageChips(messages, thread.teamId), historyEpoch: thread.historyEpoch ?? 0, steerPending: pendingSteers(thread.id).map(wireSteer), activeRun: run && { id: run.id, text: run.text, phase: run.phase, ...(run.agent ? { agent: run.agent } : {}), ...(run.tool ? { tool: run.tool } : {}), createdAt: run.createdAt }, nextCursor: null });
+      }
+      if (conversation[2] === 'steer') {
+        if (thread.todoId && entity('todos', thread.todoId).latestBuildId !== thread.id) throw new ApiError(409, 'run_view_outdated');
+        if (method === 'DELETE') return json(res, await retractSteer(thread.id, text(body.messageId, 'messageId', 200)));
+        if (method === 'POST') {
+          const content = text(body.content, 'content', 100000);
+          if (body.interrupt !== undefined && typeof body.interrupt !== 'boolean') throw new ApiError(400, 'invalid_interrupt');
+          if (body.clientMessageId != null && (typeof body.clientMessageId !== 'string' || !/^[\w-]{1,80}$/.test(body.clientMessageId))) throw new ApiError(400, 'invalid_clientMessageId');
+          const queued = await enqueueSteer(thread.id, { ...body, content });
+          if (queued) return json(res, queued);
+          if (thread.todoId) return json(res, resumeSteer(thread.id, { ...body, content }, publish));
+          const latest = entity('threads', thread.id);
+          if (body.runId != null && messagesOf(thread.id).filter(m => m.role === 'assistant').at(-1)?.id !== body.runId) throw new ApiError(409, 'run_view_outdated');
+          return json(res, postChiefMessage(latest.teamId, latest, { content, clientMessageId: body.clientMessageId }, me));
+        }
       }
       if (conversation[2] === 'stream' && method === 'GET') return openConversationStream(req, res, thread.id);
       throw new ApiError(501, 'runtime_not_connected');

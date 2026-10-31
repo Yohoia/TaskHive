@@ -12,6 +12,7 @@ export interface RemoteToolDef {
   description: string;
   parameters: Record<string, unknown>;
   replaySafe?: boolean;
+  endsTurn?: boolean;
 }
 
 export interface ExecutorProvider {
@@ -66,9 +67,15 @@ export interface ExecutorDone {
 export type ExecutorInbound =
   | { type: 'run'; step: ExecutorStep }
   | { type: 'cancel'; stepId: string }
-  | { type: 'tool_result'; callId: string; ok: boolean; text: string };
+  | { type: 'steer'; stepId: string; entry: { id: string; content: string; createdAt: number; interrupt: boolean } }
+  | { type: 'steer_retract'; stepId: string; messageId: string; requestId: string }
+  | { type: 'settle'; stepId: string; decision: 'continue' | 'finish' }
+  | { type: 'tool_result'; callId: string; ok: boolean; text: string; endTurn?: boolean };
 export type ExecutorOutbound =
   | { type: 'ready' }
+  | { type: 'idle'; stepId: string }
+  | { type: 'steer_delivered'; stepId: string; messageId: string }
+  | { type: 'steer_retracted'; stepId: string; messageId: string; requestId: string; removed: boolean }
   | { type: 'tool_call'; stepId: string; callId: string; name: string; params: unknown }
   | { type: 'frame'; stepId: string; frame: ExecutorFrame }
   | { type: 'done'; stepId: string; result: ExecutorDone };

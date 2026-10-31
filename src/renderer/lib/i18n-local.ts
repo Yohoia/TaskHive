@@ -2,6 +2,12 @@
 // Everything the original UI says goes through its own string tables (lib/locales, see
 // lib/i18n.ts); this overlay holds the rest in zh/en (zh-TW falls back to zh, ja to en).
 export const LOCAL_ZH = {
+  question_multiple: '可多选',
+  invalid_question: '问题格式无效，请让 Agent 重新提问。',
+  invalid_question_answer: '请选择有效答案；选择其他时请填写内容。',
+  question_not_found: '找不到这张问答卡。',
+  question_closed: '这张卡片已回答或已撤回，请刷新查看。',
+  question_unavailable: '当前不能回答这张卡片，请查看最新运行。',
   local_machine_hint: '将这台电脑登记到当前团队，使用应用内执行器处理任务。退出应用后离线，再次打开会恢复连接。',
   local_machine_manage: '管理这台电脑',
   local_machine_enroll: '添加这台电脑',
@@ -87,6 +93,9 @@ export const LOCAL_ZH = {
   project_repo_local_note: '可在项目设置中绑定本机 Git 仓库。任务运行产生的方案与代码变更在任务详情中查看。',
   new_project_local_source: '创建项目后，可在项目设置中绑定本机 Git 仓库。暂不提供托管仓库和远程导入。',
   // @group:chief (zh)
+  steer_held: "本轮结束后暂未送达",
+  steer_reason_run_cancelled: "本轮已中断",
+  steer_reason_turn_ended: "本轮已结束",
   feedback_local_lede: '本地版没有反馈通道，这里不会发送任何内容，也没有遥测。',
   feedback_local_body: '遇到问题时，可以先查看桌面应用的日志文件，里面记录了本地服务与界面的报错。',
   feedback_log_label: '日志文件',
@@ -126,6 +135,12 @@ export const LOCAL_ZH = {
 } as const;
 
 export const LOCAL_EN: Record<keyof typeof LOCAL_ZH, string> = {
+  question_multiple: 'Select all that apply',
+  invalid_question: 'Invalid question format. Ask the agent to rephrase it.',
+  invalid_question_answer: 'Choose valid answers and enter text when selecting Other.',
+  question_not_found: 'This question card was not found.',
+  question_closed: 'This card was answered or withdrawn. Refresh to see its state.',
+  question_unavailable: 'This card cannot be answered now. Check the latest run.',
   local_machine_hint: 'Enroll this computer in the current team to use the in-app executor. It goes offline when the app quits and reconnects on launch.',
   local_machine_manage: 'Manage this computer',
   local_machine_enroll: 'Add this computer',
@@ -208,6 +223,9 @@ export const LOCAL_EN: Record<keyof typeof LOCAL_ZH, string> = {
   project_repo_local_note: 'Bind a local Git repository in project settings. The plans and code changes a run produces show in the task details.',
   new_project_local_source: 'Create a project, then bind a local Git repository in its settings. Hosted repositories and remote import are not available.',
   // @group:chief (en)
+  steer_held: "Held after this turn",
+  steer_reason_run_cancelled: "The turn was cancelled",
+  steer_reason_turn_ended: "The turn ended",
   feedback_local_lede: 'The local build has no feedback channel: nothing is sent from here, and there is no telemetry.',
   feedback_local_body: 'When something goes wrong, check the desktop app’s log file first. It records errors from the local server and the UI.',
   feedback_log_label: 'Log file',

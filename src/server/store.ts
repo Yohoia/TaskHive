@@ -96,6 +96,7 @@ export function initializeStore(dataDir: string): Store {
       store.put('todos', { ...todo, phase, phaseAt: now, updatedAt: now, v: Number(todo.v ?? 0) + 1,
         buildHistory: Array.isArray(todo.buildHistory) ? todo.buildHistory.map(entry => entry.id === todo.latestBuildId ? { ...entry, outcome: 'failed', errorMessage: message } : entry) : [] });
     }
+    for (const queued of store.list<Document>('steers').filter(row => row.status === 'queued')) store.put('steers', { ...queued, status: 'held', reason: message });
     for (const thread of store.list<Document>('threads')) {
       if (thread.activeRun) store.put('threads', { ...thread, activeRun: false, lastTurnFailed: true, updatedAt: now, v: Number(thread.v ?? 0) + 1 });
     }

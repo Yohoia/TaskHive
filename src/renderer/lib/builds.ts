@@ -26,6 +26,11 @@ export interface DocumentDoc {
   content: string
   version: number
   createdAt: number
+  answer?: import('../../../packages/types/src/question').QuestionAnswer[]
+  answeredAt?: number
+  closedAt?: number
+  closedNote?: string
+  questionScope?: 'build' | 'chief'
   changesSummary?: ChangesSummary
   headSha?: string
   baseSha?: string
@@ -78,11 +83,14 @@ export const documentLabel = (t: Translate, doc: Pick<DocumentDoc, 'kind' | 'ver
 export type BuildStep =
   | { action: 'confirm' }
   | { action: 'retry' }
-  | { action: 'revision'; side: 'plan' | 'implement'; feedback: string; clientMessageId: string }
+  | { action: 'revision'; side: 'plan' | 'implement'; feedback: string; clientMessageId?: string; questionAnswer?: import('../../../packages/types/src/question').QuestionAnswerSubmission }
   | { action: 'review'; agentId: string; note?: string; machineId?: string; thinkingLevel?: string; planDocId?: string; changesDocId?: string };
 
 export const postBuildStep = (buildId: string, step: BuildStep) =>
   api<{ ok?: boolean; runId?: string }>(`/api/builds/${encodeURIComponent(buildId)}/steps`, { method: 'POST', body: step });
+
+export const postBuildSteer = (buildId: string, body: { content: string; runId?: string; interrupt?: boolean; clientMessageId?: string }) =>
+  api<{ messageId?: string; createdAt?: number; runId?: string }>(`/api/conversations/${encodeURIComponent(buildId)}/steer`, { method: 'POST', body });
 
 export function cancelBuildStep(buildId: string, options: { runId?: string; discard?: boolean } = {}) {
   const query = new URLSearchParams();

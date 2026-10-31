@@ -51,9 +51,11 @@
 | 4·M2 | 任务执行闭环：worktree 隔离、计划确认、真实 Diff/快照、合并 | ✅ |
 | 4 | Chief 团队工具：建/改/运行/确认/停止 Todo 等 13 个 | ✅ |
 | 4 | 独立 AI 审核、自动修订、合并冲突自动解决 | ✅ |
-| — | 本地机器登记、问答卡、执行中插话 | 🔜 |
-| — | 批量队列、定时触发、MCP、托管推送 | 🔜 |
-| — | 安装包打包、签名与跨平台验证 | 🔜 |
+| 4 | 本地机器登记：机器页添加本机、桥接状态与接单开关 | ✅ |
+| 4 | 问答卡（ask_user）：1–3 题、单选/多选/自填，回答开启下一轮 | ✅ |
+| 4 | 执行中途插话（steer）：排队送达、撤回、中断 bash、held 保留 | ✅ |
+| 5 | 批量队列、定时触发、MCP、托管推送、自动重试 | 🔜 |
+| 5 | 安装包打包、签名、备份恢复与跨平台验证 | 🔜 |
 
 ## 快速开始
 
@@ -80,7 +82,7 @@ npm run dev        # 构建并启动 Electron 桌面应用
 
 ```bash
 npm run typecheck             # 根 + renderer 类型检查
-npm test                      # unit + integration（当前 19 项）
+npm test                      # unit + integration（当前 22 项）
 npm run test:routes           # 43 个路由渲染冒烟（Electron）
 npm run test:e2e              # 桌面壳启动冒烟
 npm run test:task             # 完整任务流程 e2e

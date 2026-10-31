@@ -220,6 +220,48 @@ app.on('browser-window-created', (_event, win) => {
       await click('完成'); await shows('将改动合并到默认分支'); await click('完成', { which: 'last' });
       await until(async () => (await todoState(conflict.id)).phase === 'done', 'resolved merge done after second confirmation');
       assert.equal(readFileSync(join(repo, 'conflict.txt'), 'utf8'), 'agent\nuser\n');
+      // A question-only plan parks without a plan/Confirm; answer with radio, checkboxes and text.
+      const questionTodo = await request('/api/projects/project-local/todos', 'POST', { title: 'question fixture', spec: 'Ask before planning the data shape.' });
+      await request(`/api/todos/${questionTodo.id}`, 'PATCH', { assignment: { build: { agentId: agent.id } } });
+      await request('/api/projects/project-local/builds', 'POST', { todoIds: [questionTodo.id], withPlan: true });
+      await until(async () => (await todoState(questionTodo.id)).phase === 'confirm', 'question parked');
+      const questionBuild = await buildOf(questionTodo.id); const questionDocId = questionBuild.runs.at(-1).questionDocIds[0];
+      assert.equal(questionBuild.planDocId, null);
+      await win.loadURL(`${base}/app/todo/${questionTodo.id}`); await shows('Agent 需要你的输入');
+      assert.equal(await present('确认'), false, 'asking alone must not offer plan confirmation');
+      const choose = async (label, last = false) => {
+        const selector = `[...document.querySelectorAll('[role=radio],[role=checkbox]')].filter(e=>e.getAttribute('aria-label')===${JSON.stringify(label)})`;
+        await until(() => js(`${selector}.length>0`), `question choice ${label}`);
+        await js(`(()=>{const rows=${selector};rows[${last ? 'rows.length-1' : '0'}].click()})()`);
+      };
+      assert.equal(await enabled('发送回答'), false);
+      await choose('SQLite'); await choose('搜索'); await choose('导出'); await choose('其他', true);
+      await type('数据保留多久？ · 其他', '90 天');
+      // Unsubmitted drafts survive normal in-app navigation without being submitted or stored.
+      await click('机器'); await shows('管理这台电脑');
+      await js('history.back()'); await shows('Agent 需要你的输入');
+      await until(() => enabled('发送回答'), 'question draft restored on return');
+      assert.equal(await js("document.querySelector('textarea[aria-label=\"数据保留多久？ · 其他\"]').value"), '90 天');
+      win.setSize(1400, 1100);
+      writeFileSync(join(__dirname, '../../docs/screenshots/phase4-question-card.png'), (await win.capturePage()).toPNG());
+      await click('发送回答'); await shows('已回答');
+      await until(async () => !!(await buildOf(questionTodo.id)).planDocId, 'answer creates real plan');
+      const answered = await request(`/api/documents/${questionDocId}`); assert.ok(answered.answeredAt); assert.equal(answered.answer[2].other, '90 天');
+      assert.equal(await js("!!document.querySelector('[role=radio][aria-label=SQLite]')"), false, 'answered card folds');
+      await click('已回答', { by: 'label' }); await shows('数据保留多久？');
+      assert.equal(await present('发送回答'), false, 'recorded answers are read-only');
+      await win.loadURL(`${base}/app/todo/${questionTodo.id}`); await shows('已回答'); assert.equal(await present('发送回答'), false);
+      win.setSize(1400, 900);
+
+      // The same card works in the Chief topic, using its own answer endpoint and scope.
+      await request('/api/teams/team-local/chief', 'PATCH', { agent: { agentId: agent.id } });
+      const questionThread = (await request('/api/teams/team-local/chief/threads', 'POST')).thread;
+      await request(`/api/teams/team-local/chief/threads/${questionThread.id}/steps`, 'POST', { content: 'question fixture' });
+      await until(async () => !(await request(`/api/conversations/${questionThread.id}/messages`)).activeRun, 'Chief question parked');
+      await win.loadURL(`${base}/app/`); await shows('Agent 需要你的输入');
+      await choose('SQLite'); await choose('搜索'); await choose('导出'); await choose('其他', true); await type('数据保留多久？ · 其他', '90 天');
+      await click('发送回答'); await shows('已回答'); await shows('Your answers are recorded. Waiting for your next request.');
+
       await win.loadURL(`${base}/app/resources/machines/${machine.id}`); await shows('接受新任务');
       await js("document.querySelector('[role=checkbox]').click()");
       await until(async () => !(await request(`/api/teams/team-local/machines/${machine.id}`)).buildEnabled, 'machine stops accepting new tasks');
@@ -233,7 +275,7 @@ app.on('browser-window-created', (_event, win) => {
       assert.notEqual(reEnrolled.id, machine.id); assert.equal(reEnrolled.deviceId, machine.deviceId);
       assert.equal(readFileSync(join(repo, 'conflict.txt'), 'utf8'), 'agent\nuser\n');
       assert.deepEqual(errors, []);
-      console.log('[task-e2e] PASS: local enrollment + live worker/activity + task selection + full task/review/conflict + consent + removal/re-enrollment');
+      console.log('[task-e2e] PASS: local enrollment + live worker/activity + task selection + full task/review/conflict + questions + Chief cards + consent + removal/re-enrollment');
       clearTimeout(timer); app.quit();
     } catch (error) { console.error('[task-e2e] FAIL', error); clearTimeout(timer); app.exit(2); }
   });

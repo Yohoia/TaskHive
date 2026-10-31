@@ -1,3 +1,5 @@
+import { DocumentCard } from '../todo/DocumentCard';
+import { parseDocMarkers, stripDocMarkers } from '../../lib/builds';
 // The Chief conversation, after the original's ChiefConversation (entry module 1457). Header:
 // the leading slot (drawer button on narrow windows), the Chief agent's avatar (opens Chief
 // settings), the topic title, and the "…" menu (Chief settings, rename, copy link, delete).
@@ -29,6 +31,7 @@ import { Button } from '../ui';
 import { Icon } from '../icons';
 import { anchorBelow, openActionMenu } from '../ContextMenu';
 import { ChiefEmptyState } from './ChiefEmptyState';
+import { SteerQueue } from './SteerQueue';
 import { copyTopicLink, deleteTopic, renameTopic } from './topicActions';
 
 const CHAT_COLUMN_MAX = 896;
@@ -113,10 +116,12 @@ export function ChatHeader({ leading, toggleRoom, chief }: { leading?: ReactNode
   );
 }
 
-function MessageRow({ message, userName, agentName }: { message: ChatMessage; userName: string; agentName: string | null }) {
+function MessageRow({ message, userName, agentName, conversationId, turnBusy }: { message: ChatMessage; userName: string; agentName: string | null; conversationId: string; turnBusy?: boolean }) {
   const { t } = useT();
   const text = String(message.content ?? '');
   const user = message.role === 'user';
+  const docs = user ? [] : parseDocMarkers(text);
+  const body = docs.length ? stripDocMarkers(text) : text;
   return (
     <View className="flex-row items-start gap-2.5">
       <View className="h-6 w-6 items-center justify-center">
@@ -125,18 +130,20 @@ function MessageRow({ message, userName, agentName }: { message: ChatMessage; us
       <View className="min-w-0 flex-1">
         {user ? (
           <View className="max-w-full self-start rounded-lg rounded-tl-sm bg-surface-secondary px-3 py-2">
+            {message.origin === 'steer' ? <Text className="mb-1 text-[10px] font-medium text-content-tertiary">{t('chat.steer_bubble')}</Text> : null}
             <Text selectable className="text-sm leading-6 text-content">{text}</Text>
           </View>
         ) : message.isError ? (
           <View className="self-start rounded-lg border border-danger/30 bg-danger/5 px-3 py-2">
-            <Text selectable className="text-sm leading-6 text-danger">{text || t('common.failed')}</Text>
+            <Text selectable className="text-sm leading-6 text-danger">{body || t('common.failed')}</Text>
           </View>
         ) : (
           <View className="pt-0.5">
-            {text ? <SpecMarkdown content={text} /> : null}
+            {body ? <SpecMarkdown content={body} /> : null}
             <View className="mt-1 flex-row items-center"><TurnStatus end={message as never} /></View>
           </View>
         )}
+        {docs.map(id => <DocumentCard key={id} id={id} conversationId={conversationId} turnBusy={turnBusy} />)}
       </View>
     </View>
   );
@@ -172,7 +179,7 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
   const { session } = useStore(sessionStore);
   const chief = useChiefData();
   const { id: threadId, drafting } = useCurrentThread();
-  const { messages, chips, live, send: sendTurn, stop } = useConversation(teamId, threadId);
+  const { messages, chips, live, steerPending, send: sendTurn, sendSteer, retractSteer, stop } = useConversation(teamId, threadId);
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const inputRef = useRef<TextInput>(null);
@@ -188,19 +195,22 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
     }
   }, [threadId]);
 
-  const send = async () => {
+  const send = async (interrupt = false) => {
     const content = draft.trim();
     if (!teamId || !content || sending) return;
     setSending(true);
     try {
-      const target = threadId ?? await ensureThread(teamId);
-      await sendTurn(target, content);
-      setDraft('');
-      if (!threadId) {
-        // Select after the step is stored, so the new topic's first load already holds the turn.
-        adopted.current = target;
-        selectThread(target);
+      if (live && threadId) {
+        await sendSteer(content, interrupt);
+      } else {
+        const target = threadId ?? await ensureThread(teamId);
+        await sendTurn(target, content);
+        if (!threadId) {
+          adopted.current = target;
+          selectThread(target);
+        }
       }
+      setDraft('');
     } catch (error) {
       toast.error(localizeApiError(t, error));
     } finally {
@@ -212,7 +222,7 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
   const agentName = chief?.agentActor?.displayName ?? null;
   const column = readingColumn ? { width: '100%' as const, maxWidth: CHAT_COLUMN_MAX, alignSelf: 'center' as const } : { width: '100%' as const };
   const running = !!live;
-  const canSend = !!draft.trim() && !sending && !running;
+  const canSend = !!draft.trim() && !sending;
 
   return (
     <View className="flex-1 bg-surface">
@@ -248,7 +258,7 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
           ) : (
             <ChipsContext.Provider value={chips}>
               <View className="gap-5">
-                {messages.filter(message => message.id !== live?.id).map(message => <MessageRow key={message.id} message={message} userName={userName} agentName={agentName} />)}
+                {messages.filter(message => message.id !== live?.id).map(message => <MessageRow conversationId={threadId!} turnBusy={!!live} key={message.id} message={message} userName={userName} agentName={agentName} />)}
                 {live ? <LiveRow turn={live} agentName={agentName} /> : null}
               </View>
             </ChipsContext.Provider>
@@ -257,6 +267,7 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
       </ScrollView>
 
       <View className="px-3 pb-3 pt-1" style={column}>
+        <SteerQueue rows={steerPending} onRetract={messageId => void retractSteer(messageId).catch(error => toast.error(localizeApiError(t, error)))} />
         <View className="flex-row items-end gap-2 rounded-xl border border-line bg-surface-inset px-3 py-2">
           <TextInput
             ref={inputRef}
@@ -264,7 +275,7 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
             multiline
             value={draft}
             onChangeText={setDraft}
-            placeholder={t('chief.placeholder')}
+            placeholder={t(running ? 'chat.steer_placeholder' : 'chief.placeholder')}
             placeholderTextColor="rgb(var(--text-dim) / 1)"
             className="max-h-48 min-h-[24px] min-w-0 flex-1 py-0.5 text-sm leading-5 text-content"
             onKeyPress={event => {
@@ -275,6 +286,12 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
               }
             }}
           />
+          {running && live?.tool && canSend ? (
+            <Pressable accessibilityRole="button" accessibilityLabel={t('chat.tool_interrupt')} onPress={() => void send(true)} className="mr-1.5 h-8 flex-row items-center gap-1 rounded-lg px-1.5 active:bg-surface-hover">
+              <Icon name="stop" size={14} className="text-red-500" />
+              <Text className="text-[11px] text-red-500">{t('chat.tool_interrupt')}</Text>
+            </Pressable>
+          ) : null}
           {running ? (
             <Pressable
               accessibilityRole="button"

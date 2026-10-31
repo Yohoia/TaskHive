@@ -76,3 +76,9 @@
 `src/server/machines.ts` 为本地自写登记/选择/状态适配；`runs.ts` 提供状态读取/订阅与真实 IPC ready 握手。原版 desktop/main/machine/index.ts 依赖原服务器、~/.tds 与 CLI daemon 锁，不能直接用于本地服务，故不复制该模块或触碰其配置。main 继续通过白名单 IPC，向固定本地 origin 请求登记状态并推送给 renderer；不把 SQLite 或任意 URL 暴露给前端。继承既有退出中止与等待工具清理流程。
 
 原始 types/index.ts SHA-256 `82e0d2996bc29a1dd16e14a1847d3ca0dab7b487a5d9645ef9a87d271ea12282`；新窄投影 packages/types/src/machine.ts SHA-256 `3db38e562b16bc95b916ab3d73f40dd0614820c8596d8c9642be12fb48f81b99`，基于 :403–475、:4670–4711 裁剪并带本地运行状态字段，不是逐字副本。界面仍用现有 Card/ListRow/机器选择器，新增文字集中于 i18n-local，不改变原版文案表。
+
+## 问答卡接线（2026-10-31）
+
+packages/types/src/question.ts 基于 types/index.ts:2092–2100、2490–2505、3442、3487–3495 和 web module 729 的共享行为，原 barrel SHA-256 仍为 82e0d2996bc29a1dd16e14a1847d3ca0dab7b487a5d9645ef9a87d271ea12282；新窄模块 SHA-256 为 db114cfd8d20a793567e71bee8394fca7b71cdb0d42c824c3949e0e2de34d61e。类型/引用函数按证据提取，格式化/选择助手按构建行为重建，并非恢复原 TSX。
+
+questions.ts、QuestionCard.tsx 为自写本地适配；DocumentCard.tsx 从原 BuildConversation 现有实现抽出供 Chief 共用，不复制另一套卡片。执行器继续复用 @earendil-works/pi-agent-core 1.0.0 已有的 terminate/sequential 结果与 abort 控制，不重写 agent loop、等待调度或模型 SDK。ask_user 的成功结果通过现有 IPC remote tools 返回 endTurn，停止发生在工具执行完成之后，用户答案开启新的 pi 轮次。未增加依赖或改变 Electron/preload 权限。

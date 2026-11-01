@@ -39,6 +39,9 @@ else {
     })
     localServer = startedServer
     configureAppUrl(startedServer.url)
+    // TaskHive-only: a staged backup restore (server backup.ts) asks for a relaunch; the swap runs in
+    // the next process before its store opens. before-quit closes this server first.
+    globalThis.__taskhiveRelaunch = () => { app.relaunch(); app.quit() }
     const ses = session.fromPartition('persist:taskhive-local')
     // Automatic renderer traffic stays local. User-requested provider probes use the main-process
     // discovery bridge and external links open in the user's browser.
@@ -55,7 +58,13 @@ else {
     createMainWindow()
   }).catch((error) => {
     console.error(error)
-    dialog.showErrorBox('TaskHive 无法启动', error instanceof Error ? error.message : String(error))
+    // The local server binds a fixed port; the usual cause is another TaskHive (the packaged app
+    // or `npm start`) already running, which a bare EADDRINUSE would not tell the user.
+    const port = Number(process.env.TASKHIVE_PORT ?? 4317)
+    const message = (error as { code?: string })?.code === 'EADDRINUSE'
+      ? `本地端口 ${port} 已被占用。通常是另一个 TaskHive（安装的应用或用 npm start 启动的开发版）正在运行，请先退出它再打开。`
+      : error instanceof Error ? error.message : String(error)
+    dialog.showErrorBox('TaskHive 无法启动', message)
     app.quit()
   })
 }

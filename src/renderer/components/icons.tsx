@@ -70,6 +70,10 @@ const ICONS = {
     { kind: 'path', d: 'm22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65' },
     { kind: 'path', d: 'm22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65' },
   ] },
+  restore: { size: 12, elements: [
+    { kind: 'path', d: 'M3 12a9 9 0 1 0 3-6.7L3 8' },
+    { kind: 'path', d: 'M3 3v5h5' },
+  ] },
   key: { size: 12, elements: [
     { kind: 'circle', cx: '7.5', cy: '15.5', r: '4.5' },
     { kind: 'path', d: 'M10.7 12.3 21 2' },
@@ -327,6 +331,24 @@ const ICONS = {
     { kind: 'path', d: 'm7 20 5-5 5 5' },
     { kind: 'path', d: 'm7 4 5 5 5-5' },
   ] },
+  // Repository browser (GitBranchIcon ~109963, DownloadIcon ~109939, FolderOpenIcon ~109986,
+  // BackIcon ~109145, ForwardIcon ~109163).
+  gitBranch: { size: 14, elements: [
+    { kind: 'line', x1: '6', y1: '3', x2: '6', y2: '15' },
+    { kind: 'circle', cx: '18', cy: '6', r: '3' },
+    { kind: 'circle', cx: '6', cy: '18', r: '3' },
+    { kind: 'path', d: 'M18 9a9 9 0 0 1-9 9' },
+  ] },
+  download: { size: 18, elements: [
+    { kind: 'path', d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' },
+    { kind: 'polyline', points: '7 10 12 15 17 10' },
+    { kind: 'line', x1: '12', y1: '15', x2: '12', y2: '3' },
+  ] },
+  folderOpen: { size: 14, elements: [
+    { kind: 'path', d: 'm6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2' },
+  ] },
+  back: { size: 16, elements: [{ kind: 'polyline', points: '15 18 9 12 15 6' }] },
+  forward: { size: 16, elements: [{ kind: 'polyline', points: '9 18 15 12 9 6' }] },
 } satisfies Record<string, IconDef>;
 
 export type IconName = keyof typeof ICONS;

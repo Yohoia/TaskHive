@@ -1,6 +1,9 @@
 import { pendingSteers, queuedForRun, holdSteers, wireSteer, type SteerEntry } from './steering';
 import { QUESTION_PROMPT, questionToolset, questionIds, commitQuestionAnswer, type PreparedAnswer } from './questions';
 import { withQuestionRefs } from '../../packages/types/src/question';
+import { memoryToolset } from './memory';
+import { CARD_PROMPT, cardToolset } from './cards';
+import { attachmentScope } from './attachments';
 // Local runs: the server half of the execution loop. It plays the original cloud server's role
 // toward a forked local executor (src/executor): builds the step (model + provider config with the
 // decrypted key, prompt, tools), relays executor frames to the conversation stream in the
@@ -265,6 +268,8 @@ export async function settleRuns(): Promise<void> { await Promise.all([...state(
 // Dispatch one step; `onDone` persists the outcome.
 export async function dispatch(step: ExecutorStep, run: ActiveRun, onDoneHandler: (result: ExecutorDone) => void | Promise<void>, options: DispatchOptions = {}): Promise<void> {
   let finish!: () => void; const finished = new Promise<void>(resolve => { finish = resolve; });
+  // Every step resolves its own team's attachment markers (attachments.ts).
+  step.attachments ??= attachmentScope(step.conversationId);
   state().pending.set(step.stepId, { run, onDone: onDoneHandler, onTool: options.onTool, cleanup: options.cleanup, finished, finish }); runtimeChanged();
   try {
     if (options.prepare) {
@@ -377,6 +382,60 @@ export function modelConfigFor(teamId: string, agent: Row): { agent: ExecutorSte
   return { agent: { provider: agent.provider, modelId: agent.modelId, thinkingLevel: agent.thinkingLevel ?? null }, providers };
 }
 
+// ── Agent capabilities ───────────────────────────────────────────────────────────────────────
+// The acting agent's grants as the original's step fields (ModelMachineStep, index.ts:4500–4626):
+// default skills (AgentActor.skills), granted connections with their credentials decrypted for
+// this step only (mcpServers / mcpServerCredentials), and — on a step with a shell — the secrets
+// it may read (secretEnv), with their names and descriptions told to the model (secretNames).
+// Grants that name a deleted or another team's row are dropped, not an error (llms-full.txt
+// "Removing a connection"). Secrets follow /docs/secrets: AgentActor.secrets is ids or
+// ALL_SECRETS ('*', index.ts:153); a task sees the team's secrets and its own project's, a
+// project secret overriding a team secret of the same name. Values never enter the prompt, a
+// log or the store in clear; a credential that fails to decrypt is skipped.
+const ALL_SECRETS = '*';
+const SECRETS_NOTE = 'Team secrets are set as environment variables in every bash command you run. Use them by name (for example "$NAME"); never print, echo, log or commit their values, and never write them into files. Available variables:';
+export function capabilitiesFor(teamId: string, agent: Row, scope: { projectId?: string; shell: boolean }): Pick<ExecutorStep, 'skills' | 'mcpServers' | 'mcpServerCredentials' | 'secretEnv'> & { secretsPrompt?: string } {
+  const granted = (collection: string, ids: unknown) => (Array.isArray(ids) ? ids : [])
+    .map(id => (typeof id === 'string' ? store().get<Row>(collection, id) : undefined))
+    .filter((row): row is Row => !!row && row.teamId === teamId);
+  const skills = granted('skills', agent.skills).map(row => ({
+    id: row.id, name: String(row.name), description: String(row.description ?? ''), updatedAt: Number(row.updatedAt ?? row.createdAt ?? 0),
+    files: (Array.isArray(row.files) ? row.files : []).filter((f: Row) => typeof f?.name === 'string').map((f: Row) => ({ name: f.name as string, content: typeof f.content === 'string' ? f.content : '' })),
+  }));
+  const servers = granted('mcp-servers', agent.mcpServers).filter(row => typeof row.slug === 'string' && (row.transport === 'http' ? !!row.url : !!row.command));
+  const mcpServers = servers.map(row => ({
+    id: row.id, label: String(row.label ?? row.slug), slug: row.slug as string, transport: row.transport === 'http' ? 'http' as const : 'stdio' as const,
+    ...(row.url ? { url: row.url as string } : {}), ...(row.command ? { command: row.command as string } : {}),
+    ...(row.args ? { args: Array.isArray(row.args) ? row.args.map(String) : String(row.args).split(/\s+/).filter(Boolean) } : {}),
+  }));
+  const mcpServerCredentials = servers.flatMap(row => {
+    const field = row.transport === 'http' ? 'encryptedHeaders' : 'encryptedEnv';
+    try {
+      const bag = row[field] ? JSON.parse(store().decrypt(row[field])) as Record<string, string> : {};
+      return [{ id: row.id, credential: row.transport === 'http' ? { type: 'http' as const, headers: bag } : { type: 'stdio' as const, env: bag } }];
+    } catch { return []; }
+  });
+  const out: ReturnType<typeof capabilitiesFor> = {
+    ...(skills.length ? { skills } : {}),
+    ...(mcpServers.length ? { mcpServers, mcpServerCredentials } : {}),
+  };
+  const grants = Array.isArray(agent.secrets) ? agent.secrets : [];
+  if (!scope.shell || !grants.length) return out;
+  const all = grants.includes(ALL_SECRETS);
+  const visible = store().list<Row>('secrets')
+    .filter(row => row.teamId === teamId && (!row.projectId || row.projectId === scope.projectId) && (all || grants.includes(row.id)))
+    // Team rows first, so a project row of the same name overwrites it below.
+    .sort((a, b) => Number(!!a.projectId) - Number(!!b.projectId));
+  const byName = new Map<string, { value: string; description: string }>();
+  for (const row of visible) {
+    try { byName.set(row.name, { value: store().decrypt(row.encryptedValue), description: String(row.description ?? '') }); } catch { /* skipped */ }
+  }
+  if (!byName.size) return out;
+  const secretEnv = Object.fromEntries([...byName].map(([name, { value }]) => [name, value]));
+  const secretsPrompt = `${SECRETS_NOTE}\n${[...byName].map(([name, { description }]) => `- ${name}${description ? `: ${description}` : ''}`).join('\n')}`;
+  return { ...out, secretEnv, secretsPrompt };
+}
+
 // ── Chief turns ──────────────────────────────────────────────────────────────────────────────
 // The chief's system note and team tools come from chiefTools.ts (passed in by api.ts).
 export interface ChiefTurnInput {
@@ -412,7 +471,13 @@ export function startChiefTurn({ teamId, thread, content, clientMessageId, agent
     userMessageId, userPhase: 'chief', userText: content, userCreatedAt: now, assistantCreatedAt: run.createdAt, agent: runAgent,
   });
   const questions = questionToolset({ teamId, conversationId: thread.id, runId, agentId: agent.id, scope: 'chief', phase: 'chief', publish: (_team, _type, doc) => onDocument?.(doc) });
+  // The chief's memory is the memory of the agent it runs as, every project's entries (memory.ts).
+  const memory = memoryToolset({ teamId, agent, runId, conversationId: thread.id, scope: 'chief', phase: 'chief', nudge: true });
+  // Confirm/input cards (cards.ts): proposals park the turn like ask_user.
+  const cards = cardToolset({ teamId, threadId: thread.id, runId, agentId: agent.id, publish: (_team, _type, doc) => onDocument?.(doc) });
   const chiefDir = join(store().dataDir, 'chief', teamId);
+  // The chief has no shell and no project, so it gets no secrets; skills and connections ride along.
+  const { secretsPrompt: _none, ...capabilities } = capabilitiesFor(teamId, agent, { shell: false });
   const step: ExecutorStep = {
     stepId: runId,
     conversationId: thread.id,
@@ -421,9 +486,10 @@ export function startChiefTurn({ teamId, thread, content, clientMessageId, agent
     sessionDir: join(store().dataDir, 'pi', 'sessions', thread.id),
     persistent: true,
     prompt: content,
-    appendSystemPrompt: `${toolset.prompt}\n${QUESTION_PROMPT}`,
+    appendSystemPrompt: `${toolset.prompt}\n${QUESTION_PROMPT}\n${CARD_PROMPT}\n${memory.prompt}`,
     tools: [],
-    remoteTools: [...toolset.defs, ...questions.defs],
+    remoteTools: [...toolset.defs, ...questions.defs, ...cards.defs, ...memory.defs],
+    ...capabilities,
     ...model,
   };
   void dispatch(step, run, result => {
@@ -443,9 +509,10 @@ export function startChiefTurn({ teamId, thread, content, clientMessageId, agent
       const finishedAt = Date.now();
       onFinished(store().put('threads', { ...current, activeRun: false, lastTurnAt: finishedAt, lastTurnFailed: failed, updatedAt: finishedAt, v: Number(current.v ?? 0) + 1 }));
     }
+    memory.notice(run.createdAt);
     if (failed) emit(thread.id, { type: 'failed', messageId: runId, error: result.error, durationMs: result.durationMs });
     else emit(thread.id, { type: 'state', messageId: runId, durationMs: result.durationMs, ...(stopReason ? { stopReason } : {}) });
-  }, { onTool: (name, params) => ['ask_user', 'close_question'].includes(name) ? questions.onTool(name, params) : toolset.onTool(name, params) });
+  }, { onTool: (name, params) => memory.handles(name) ? memory.onTool(name, params) : ['ask_user', 'close_question'].includes(name) ? questions.onTool(name, params) : cards.handles(name) ? cards.onTool(name, params) : toolset.onTool(name, params) });
   return { runId };
 }
 

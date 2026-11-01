@@ -78,7 +78,9 @@ test('AI review: read-only pinned artifact → critique → producer revision; s
     assert.equal(conversation.find(row => row.id === firstReview.runId).agent.agentId, reviewer.id);
     assert.equal(conversation.find(row => row.id === `${firstReview.runId}:revision`).origin, 'synthetic');
     const reviewerCall = seen.find(body => text(body.messages.findLast(row => row.role === 'user')?.content).startsWith('TaskHive independent review'));
-    assert.ok(reviewerCall.tools.every(tool => ['read', 'grep', 'find', 'ls'].includes(tool.function.name)));
+    // Reviewers also get the read-only `attachment`, `todos` and `conversation` tools (llms-full.txt:4501).
+    assert.ok(reviewerCall.tools.every(tool => ['read', 'grep', 'find', 'ls', 'attachment', 'todos', 'conversation'].includes(tool.function.name)));
+    assert.ok(['todos', 'conversation'].every(name => reviewerCall.tools.some(tool => tool.function.name === name)), 'review turns carry the read-only board tools');
     assert.equal(reviewerCall.messages.filter(row => row.role === 'assistant').length, 0, 'reviewer starts in a fresh ephemeral session');
     assert.ok(seen.some(body => body.messages.some(row => row.role === 'tool' && text(row.content).includes(originalPlan.content))), 'reviewer read the pinned artifact context');
 

@@ -1,12 +1,14 @@
 // Settings → General (original GeneralSettings, entry module 1594): the language picker (an action
 // sheet of LOCALES, switching live) and the light/dark theme segment. The original's sign-out
-// button is left out: the local session is fixed and has nothing to sign out of.
+// button is left out: the local session is fixed and has nothing to sign out of. Below the original
+// rows sits the TaskHive-only Data section (DataSettings.tsx).
 import { useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { Icon } from '../icons';
 import { InfoList, InfoRow, Segmented } from './rows';
 import { LOCALES, LOCALE_LABELS, useT } from '../../lib/i18n';
 import { useTheme, type ThemeMode } from '../../theme/tokens';
+import { DataSettings } from './DataSettings';
 
 const THEMES: ThemeMode[] = ['light', 'dark'];
 
@@ -57,6 +59,8 @@ export function GeneralSettings() {
           </>
         ) : null}
       </View>
+      {/* TaskHive-only: local data backup and restore, below the original's rows. */}
+      <DataSettings />
     </View>
   );
 }

@@ -11,7 +11,7 @@ import { api } from '../../lib/api';
 import { localizeApiError } from '../../lib/apiErrors';
 import { useT } from '../../lib/i18n';
 import { useStore } from '../../lib/store';
-import { membersStore, projectsStore, tagsStore, type Tag } from '../../lib/stores';
+import { membersStore, projectsStore, tagsStore, teamsStore, type Tag } from '../../lib/stores';
 import { toast } from '../../lib/toast';
 import { copyText, createdStamp, findActor, setTaskChecked } from '../../lib/todos';
 import { ProjectAvatar } from '../ProjectAvatar';
@@ -20,6 +20,8 @@ import { Icon } from '../icons';
 import { ActorAvatar } from './ActorAvatar';
 import { SpecMarkdown } from './SpecMarkdown';
 import { TagPicker } from './Tags';
+import { useSpecAttachments } from '../../lib/attachments';
+import { AttachButton, ComposerAttachments, SpecWithAttachments } from '../attachments/Attachments';
 
 function QuietIconButton({ label, onPress, disabled, children }: { label: string; onPress: () => void; disabled?: boolean; children: ReactNode }) {
   return (
@@ -46,6 +48,10 @@ export function TodoInfoView({ todo, onTodo, assignment, editing, onEditingChang
   const allTags = useStore(tagsStore);
   const [title, setTitle] = useState(todo.title);
   const [spec, setSpec] = useState(todo.spec ?? '');
+  // Spec attachments (paperclip, paste, drop) land as markers in the spec text (module 1627).
+  const specInput = useRef<TextInput>(null);
+  const { teamId } = useStore(teamsStore);
+  const specFiles = useSpecAttachments(teamId, spec, setSpec, specInput, editing);
   const [saving, setSaving] = useState(false);
   const [duplicating, setDuplicating] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -72,7 +78,7 @@ export function TodoInfoView({ todo, onTodo, assignment, editing, onEditingChang
   };
 
   const save = async () => {
-    if (!title.trim()) return;
+    if (!title.trim() || specFiles.pending) return;
     setSaving(true);
     try {
       const updated = await api<Todo>(`/api/todos/${encodeURIComponent(todo.id)}`, { method: 'PATCH', body: { title: title.trim(), spec: spec.trim() } });
@@ -138,7 +144,9 @@ export function TodoInfoView({ todo, onTodo, assignment, editing, onEditingChang
               placeholderTextColor="rgb(var(--text-dim) / 1)"
               className="rounded-md border border-line bg-surface-inset px-3 py-2 text-base font-semibold text-content"
             />
+            <ComposerAttachments markers={specFiles.markers} onRemove={specFiles.remove} />
             <TextInput
+              ref={specInput}
               value={spec}
               onChangeText={setSpec}
               editable={!saving}
@@ -150,7 +158,8 @@ export function TodoInfoView({ todo, onTodo, assignment, editing, onEditingChang
             />
             <View className="flex flex-row items-center justify-end gap-1.5">
               <Button variant="ghost" disabled={saving} onPress={cancelEdit}>{t('todo_modal.cancel')}</Button>
-              <Button small variant="primary" disabled={saving || !title.trim()} onPress={() => void save()}>
+              <View className="mr-auto"><AttachButton onPress={specFiles.pick} disabled={saving} /></View>
+              <Button small variant="primary" disabled={saving || !title.trim() || specFiles.pending} onPress={() => void save()}>
                 {saving ? '…' : t('todo_modal.save')}
               </Button>
             </View>
@@ -186,7 +195,7 @@ export function TodoInfoView({ todo, onTodo, assignment, editing, onEditingChang
             </View>
 
             {(todo.spec ?? '').trim()
-              ? <SpecMarkdown content={todo.spec} onToggleTask={toggleTask} />
+              ? <SpecWithAttachments content={todo.spec} render={(text, base) => <SpecMarkdown content={text} onToggleTask={(index, checked) => toggleTask(base + index, checked)} />} />
               : <Text className="text-sm italic text-content-dim">{t('todo_panel.no_spec')}</Text>}
 
             <View className="flex flex-row items-center gap-2">

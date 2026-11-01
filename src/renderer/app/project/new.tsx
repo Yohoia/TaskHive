@@ -1,15 +1,23 @@
-// New project (original route 1517 with NewProjectForm, entry module ~133771): a 560px column,
-// step one is the name with an optional icon, "Next" leads to the source step. Locally there is
-// only one source — a project without a repository — and the step says why before "Create".
+// New project (original route 1517 with NewProjectForm, entry module 1145): a 560px column,
+// step one is the name with an optional icon, "Next" leads to the file-source step. The original
+// offers hosted / GitHub / external repositories, a new hosted repo being empty or seeded by
+// "Import a local folder" (desktop shell: pick → inspect → create the project → push). Locally
+// there is no hosted Git, so the step offers the local folder, linked in place through POST
+// /api/projects/:id/repository (never pushed), or no repository yet. The original's two-phase
+// failure handling stays: a project created but not linked offers "Retry" or opening it as is.
 import { useState } from 'react';
 import { Image, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { useRouter } from 'expo-router';
-import { Button, ErrorText } from '../../components/ui';
+import type { DesktopFolderInspection } from '../../../../packages/types/src/desktop';
+import { Button } from '../../components/ui';
 import { Icon } from '../../components/icons';
 import { ProjectAvatar } from '../../components/ProjectAvatar';
+import { DesktopRequiredCard, ErrorNotice, LocalFolderPanel, RadioOption } from '../../components/repository/LocalFolderPanel';
 import { api } from '../../lib/api';
 import { localizeApiError } from '../../lib/apiErrors';
+import { desktopBridge } from '../../lib/bridge';
 import { useT } from '../../lib/i18n';
+import { folderProblem } from '../../lib/repository';
 import { useStore } from '../../lib/store';
 import { loadProjects, teamsStore, type Project } from '../../lib/stores';
 import { toast } from '../../lib/toast';
@@ -20,28 +28,54 @@ export default function NewProjectPage() {
   const { t } = useT();
   const router = useRouter();
   const { teamId } = useStore(teamsStore);
+  const canPick = !!desktopBridge()?.localImport;
   const [step, setStep] = useState<'name' | 'repo'>('name');
   const [name, setName] = useState('');
   const [icon, setIcon] = useState<string | null>(null);
+  const [source, setSource] = useState<'local' | 'none'>(canPick ? 'local' : 'none');
+  const [folder, setFolder] = useState<DesktopFolderInspection | null>(null);
+  const [created, setCreated] = useState<Project | null>(null);
   const [busy, setBusy] = useState(false);
+  const [linking, setLinking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const next = () => { if (name.trim()) setStep('repo'); };
+  const open = (project: Project) => router.replace({ pathname: '/project/[id]', params: { id: project.id, name: project.name } });
+  const ready = !!name.trim() && (source === 'none' || (!!folder && !folderProblem(folder)));
 
   const create = async () => {
-    if (!teamId || !name.trim() || busy) return;
+    if (!teamId || !ready || busy) return;
     setBusy(true);
     setError(null);
-    try {
-      const project = await api<Project>('/api/projects', { method: 'POST', body: { teamId, name: name.trim() } });
+    let project = created;
+    if (!project) {
+      try {
+        // The original's empty-project body (newProjectPayload, module 715).
+        project = await api<Project>('/api/projects', { method: 'POST', body: { provider: 'platform', teamId, name: name.trim() } });
+      } catch (cause) {
+        setError(localizeApiError(t, cause));
+        setBusy(false);
+        return;
+      }
       if (icon) await api(`/api/projects/${encodeURIComponent(project.id)}`, { method: 'PATCH', body: { iconUrl: icon } }).catch(() => null);
-      await loadProjects(teamId);
-      toast.success(t('new_project.created_toast'));
-      router.replace({ pathname: '/project/[id]', params: { id: project.id, name: project.name } });
-    } catch (cause) {
-      setError(localizeApiError(t, cause));
-      setBusy(false);
+      await loadProjects(teamId).catch(() => null);
     }
+    if (source === 'local' && folder) {
+      setCreated(project);
+      setLinking(true);
+      try {
+        await api<Project>(`/api/projects/${encodeURIComponent(project.id)}/repository`, { method: 'POST', body: { localPath: folder.dir } });
+      } catch (cause) {
+        setError(localizeApiError(t, cause));
+        setLinking(false);
+        setBusy(false);
+        return;
+      }
+      setLinking(false);
+      await loadProjects(teamId).catch(() => null);
+      toast.success(t('local_import_done_toast', { dir: folder.dir }));
+    } else toast.success(t('new_project.created_toast'));
+    open(project);
   };
 
   return (
@@ -85,18 +119,33 @@ export default function NewProjectPage() {
               <View className="flex flex-row items-center gap-2">
                 <ProjectAvatar name={name.trim()} iconUrl={icon} size={24} rounded={6} />
                 <Text className="flex-1 text-sm font-medium text-content" numberOfLines={1}>{name}</Text>
-                <Pressable accessibilityRole="button" disabled={busy} onPress={() => setStep('name')} hitSlop={6}>
-                  <Text className="text-xs text-indigo-500">{t('new_project.change')}</Text>
-                </Pressable>
+                {!created ? (
+                  <Pressable accessibilityRole="button" disabled={busy} onPress={() => setStep('name')} hitSlop={6}>
+                    <Text className="text-xs text-indigo-500">{t('new_project.change')}</Text>
+                  </Pressable>
+                ) : null}
               </View>
               <View className="gap-1.5">
                 <Text className="text-xs font-medium text-content-secondary">{t('new_project.source_label')}</Text>
-                <View className="rounded-lg border border-line bg-surface-secondary px-4 py-3">
-                  <Text className="text-xs leading-5 text-content-secondary">{t('new_project_local_source')}</Text>
+                <View accessibilityRole="radiogroup" className="gap-2">
+                  <RadioOption title={t('new_project.source_local')} desc={t('new_project_source_local_desc')} selected={source === 'local'} onPress={() => { setSource('local'); setError(null); }} disabled={!!created} />
+                  <RadioOption title={t('new_project_source_none')} desc={t('new_project_source_none_desc')} selected={source === 'none'} onPress={() => { setSource('none'); setError(null); }} disabled={!!created} />
                 </View>
               </View>
-              <ErrorText error={error} />
-              <Button variant="primary" disabled={busy || !name.trim()} onPress={() => void create()}>{busy ? '…' : t('new_project.create')}</Button>
+              {source === 'local' ? (canPick ? (
+                <LocalFolderPanel
+                  folder={folder}
+                  disabled={!!created || busy}
+                  onPicked={picked => { if (!name.trim() || name === folder?.name) setName(picked.name); setFolder(picked); setError(null); }}
+                />
+              ) : <DesktopRequiredCard />) : null}
+              {error ? <ErrorNotice message={error} /> : null}
+              {created && !busy ? <Text className="text-xs leading-5 text-content-secondary">{t('local_import_created_not_linked')}</Text> : null}
+              <View className="gap-2">
+                <Button variant="primary" disabled={!ready || busy} onPress={() => void create()}>{busy ? '…' : created ? t('local_import_retry') : t('new_project.create')}</Button>
+                {linking ? <Text className="text-center text-xs text-content-dim">{t('local_import_linking')}</Text> : null}
+                {created && !busy ? <Button onPress={() => open(created)}>{t('local_import_open_unlinked')}</Button> : null}
+              </View>
             </>
           )}
         </View>

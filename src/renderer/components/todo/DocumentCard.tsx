@@ -6,7 +6,9 @@ import { documentLabel, useDocument } from '../../lib/builds';
 import { useT } from '../../lib/i18n';
 import { Icon } from '../icons';
 import { QuestionCard } from './QuestionCard';
-export function DocumentCard({ id, onOpen, conversationId, turnBusy }: { id: string; onOpen?: (docId: string) => void; conversationId: string; turnBusy?: boolean }) {
+import { ConfirmCard, InputCard } from './ChiefCards';
+// superseded: a later user message exists, so a Chief card under this message has expired.
+export function DocumentCard({ id, onOpen, conversationId, turnBusy, superseded }: { id: string; onOpen?: (docId: string) => void; conversationId: string; turnBusy?: boolean; superseded?: boolean }) {
   const { t } = useT();
   const router = useRouter();
   const { doc, notFound } = useDocument(id);
@@ -19,6 +21,8 @@ export function DocumentCard({ id, onOpen, conversationId, turnBusy }: { id: str
     );
   }
   if (doc?.kind === 'question') return <QuestionCard id={id} conversationId={conversationId} turnBusy={turnBusy} />;
+  if (doc?.kind === 'confirm') return <ConfirmCard id={id} conversationId={conversationId} turnBusy={turnBusy} superseded={superseded} />;
+  if (doc?.kind === 'input') return <InputCard id={id} conversationId={conversationId} turnBusy={turnBusy} superseded={superseded} />;
   const excerpt = markdownExcerpt(doc?.content ?? '');
   return (
     <Pressable

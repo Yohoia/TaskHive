@@ -38,7 +38,7 @@ taskhive/
     scripts/                 前端构建辅助（mount-at-app.mjs、extract-locales.mjs）
     public/                  静态资源原样进导出根（favicon、fonts/ 两个原版 woff2）
     （package.json/app.json/tsconfig/babel/metro/tailwind/global.css 为工程配置）
-  src/server/                本地回环服务：api.ts、runs.ts（会话调度）、taskRuns.ts（任务闭环）、todos.ts（建/改 todo）、chiefTools.ts（Chief 团队工具）、machines.ts（本机登记/选择/状态）、questions.ts（问答卡/回答校验）、workspace.ts（本机 Git）、store.ts、renderer.ts、index.ts、cli.ts
+  src/server/                本地回环服务：api.ts、runs.ts（会话调度）、taskRuns.ts（任务闭环）、todos.ts（建/改 todo）、chiefTools.ts（Chief 团队工具）、machines.ts（本机登记/选择/状态）、questions.ts（问答卡/回答校验）、workspace.ts（本机 Git）、repository.ts（只读仓库浏览）、store.ts、renderer.ts、index.ts、cli.ts
     next/                    Next.js 项目（只放 pages/api 与配置）
   src/executor/              本地执行器（服务端 fork 的子 Node 进程，内嵌 pi 运行时）
   src/shared/                main / preload / server / executor 共用的协议与常量

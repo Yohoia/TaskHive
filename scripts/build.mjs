@@ -1,7 +1,7 @@
 import { build } from 'esbuild';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { cp, rm } from 'node:fs/promises';
+import { cp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -27,3 +27,9 @@ console.log('\n  out/renderer');
 // Next compiles the API route itself; a stale out/next would serve old API code.
 const next = spawnSync(process.execPath, [resolve(root, 'node_modules/next/dist/bin/next'), 'build', '--webpack', 'src/server/next'], { cwd: root, stdio: 'inherit', env: { ...process.env, NEXT_TELEMETRY_DISABLED: '1' } });
 if (next.status !== 0) process.exit(next.status ?? 1);
+
+// The production server's Next dir lives in out/ too, so a packaged app never reads src/: the
+// same settings as src/server/next/next.config.mjs, with distDir pointing at the sibling build.
+await rm(resolve(root, 'out/next-app'), { recursive: true, force: true });
+await mkdir(resolve(root, 'out/next-app'), { recursive: true });
+await writeFile(resolve(root, 'out/next-app/next.config.mjs'), "export default { distDir: '../next', poweredByHeader: false, devIndicators: false };\n");

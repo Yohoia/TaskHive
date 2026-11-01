@@ -1,6 +1,8 @@
 import { QUESTION_PROMPT, questionToolset, questionIds, prepareQuestionAnswer, commitQuestionAnswer, recoverQuestionRefs, type PreparedAnswer } from './questions';
 import { withQuestionRefs } from '../../packages/types/src/question';
 import { selectMachine } from './machines';
+import { memoryToolset } from './memory';
+import { reviewToolset } from './chiefTools';
 // Todo builds on the original contracts: POST /api/projects/:p/builds (module 1163), build steps
 // confirm / revision / retry and stop (module 1164), merge, and the todo phase actions (module
 // 1451). A Build is a durable artifact, not a state machine (index.ts:1962): Todo.phase is the
@@ -9,9 +11,10 @@ import { selectMachine } from './machines';
 // turn, never implicit consent. Implement turns end in a checkpoint commit on the build branch
 // (executor workspace.ts:274); the change review reads Git at the changes Document's shas.
 import { join } from 'node:path';
+import { existsSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { getStore } from './store';
-import { activeRunOf, cancelConversationRun, dispatch, emit, modelConfigFor, recordUsage, runsStopping, RunError, type ActiveRun } from './runs';
+import { activeRunOf, cancelConversationRun, capabilitiesFor, dispatch, emit, modelConfigFor, recordUsage, runsStopping, RunError, type ActiveRun } from './runs';
 import { adoptMergeCandidate, changesIdentity, commitCheckpoint, commitMergeAttempt, createDetachedWorkspace, createWorkspace, diffResponse, landBuild, MergeConflictError, prepareMergeAttempt, removeDetachedWorkspace, restoreCheckpoint, reusableMergeAttempt } from './workspace';
 import {
   STEP_DEF, SUPERSEDED_BUILD_ERROR, UNBUILDABLE_TODO_PHASES, buildUserMessageId, isBuildSuperseded, noteTrackForPhase, parseCommitMessageTag,
@@ -41,9 +44,12 @@ const actor = () => { const me = get('users', 'local-user'); return { id: me.id 
 // and Canceller.agent (index.ts:3971).
 export type ActingAgent = { id: string; name: string } | undefined;
 const onBehalf = (by: ActingAgent) => ({ name: actor().name, actorId: actor().id, ...(by ? { agent: by.name, agentId: by.id } : {}) });
-const triggeredBy = (by: ActingAgent | 'chief' | undefined) => (by ? { triggerBy: 'chief' as const } : {});
+const triggeredBy = (by: ActingAgent | 'chief' | 'schedule' | undefined) => (by === 'schedule' ? { triggerBy: 'schedule' as const } : by ? { triggerBy: 'chief' as const } : {});
+// The schedule sweep's start (schedules.ts): triggerSource 'schedule' (index.ts:1957), and a due
+// cycle takes over an unfinished build instead of being refused (index.ts:1432–1434).
+export type StartOptions = { triggerSource?: 'schedule'; takeover?: boolean };
 declare global { var __taskhiveMerging: Set<string> | undefined; }
-const merging = () => globalThis.__taskhiveMerging ??= new Set();
+export const merging = () => globalThis.__taskhiveMerging ??= new Set();
 
 function agentFor(todo: Row, phase: 'plan' | 'build'): Row {
   const selection = todo.assignment?.[phase] ?? todo.assignment?.build;
@@ -61,7 +67,8 @@ const docsOf = (buildId: string, kind: string) => store().list<Row>('documents')
 // so every `todo` stream event carries it, rewritten whenever a build or its runs change.
 function historyEntry(build: Row): Row {
   const done = (build.runs ?? []).filter((run: Row) => !['queued', 'running'].includes(run.status));
-  const usage = done.filter((run: Row) => run.usage).reduce((sum: Usage | null, run: Row) => {
+  // Rewound turns (restore.ts) leave the history but their spend stays counted (index.ts:2028).
+  const usage = [...done, ...(build.rewoundRuns ?? [])].filter((run: Row) => run.usage).reduce((sum: Usage | null, run: Row) => {
     const next: Usage = sum ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0 };
     for (const key of Object.keys(next)) next[key] += run.usage[key] ?? 0;
     return next;
@@ -71,7 +78,7 @@ function historyEntry(build: Row): Row {
 }
 // setTodoPhase's bookkeeping (Todo fields, index.ts:1817): phaseAt on a real transition, lastRunAt
 // into queued/planning/building, hasPlan/hasChanges/hasChecklist from the latest build.
-function saveTodo(todo: Row, patch: Body): Row {
+export function saveTodo(todo: Row, patch: Body): Row {
   const latestId = 'latestBuildId' in patch ? patch.latestBuildId : todo.latestBuildId;
   const builds = buildsOf(todo.id);
   const latest = builds.find(build => build.id === latestId);
@@ -84,15 +91,15 @@ function saveTodo(todo: Row, patch: Body): Row {
     machineId: latest?.machineId ?? null, buildHistory: builds.map(historyEntry), hasPlan: !!latest?.planDocId, hasChanges: !!latest?.diffHash, hasChecklist: !!latest?.withChecklist,
   });
 }
-const publishBoth = (publish: Publish, todo: Row | undefined, build: Row | undefined) => {
+export const publishBoth = (publish: Publish, todo: Row | undefined, build: Row | undefined) => {
   if (build) publish(build.teamId, 'build', build);
   if (todo) publish(todo.teamId, 'todo', todo);
 };
-function systemMessage(build: Row, phase: string, payload: SystemMessagePayload, id = `${build.id}:system-${crypto.randomUUID()}`, extra: Body = {}): Row {
+export function systemMessage(build: Row, phase: string, payload: SystemMessagePayload, id = `${build.id}:system-${crypto.randomUUID()}`, extra: Body = {}): Row {
   return store().put('messages', { id, conversationId: build.id, buildId: build.id, role: 'system', content: JSON.stringify(payload), phase, createdAt: Date.now(), ...extra });
 }
 // Every build write is addressed by id; one the todo no longer points at is read-only history.
-function liveBuild(buildId: string): { build: Row; todo: Row } {
+export function liveBuild(buildId: string): { build: Row; todo: Row } {
   const build = get('builds', buildId);
   const todo = get('todos', build.todoId);
   if (!todo.latestBuildId || isBuildSuperseded(todo as { latestBuildId?: string | null }, build.id)) throw new RunError(409, SUPERSEDED_BUILD_ERROR);
@@ -105,18 +112,23 @@ function assertViewed(body: Body, key: 'planDocId' | 'changesDocId', build: Row)
 
 // ── Start: POST /api/projects/:p/builds ────────────────────────────────────────────────────────
 const taskText = (todo: Row) => `Task: ${todo.title}\n\n${todo.spec ?? ''}`.trim();
-export async function startBuilds(project: Row, body: Body, publish: Publish, by?: ActingAgent): Promise<{ buildIds: string[] }> {
+export async function startBuilds(project: Row, body: Body, publish: Publish, by?: ActingAgent, options: StartOptions = {}): Promise<{ buildIds: string[] }> {
   const ids = body.todoIds;
   if (!Array.isArray(ids) || !ids.length || ids.length > 50 || ids.some(id => typeof id !== 'string')) throw new RunError(400, 'invalid_todoIds');
   // Checklist generation remains unavailable; machine selection uses the real local registry.
   if (body.withChecklist === true) throw new RunError(501, 'checklist_not_connected');
-  const machineId = selectMachine(project.teamId, body.machineId, undefined, new Set(ids).size);
+  // A takeover frees the superseded build's slot, so it does not count against capacity.
+  const replaced = options.takeover && ids.length === 1 ? store().get<Row>('todos', ids[0])?.latestBuildId : undefined;
+  const machineId = selectMachine(project.teamId, body.machineId, replaced, new Set(ids).size);
   const reusePlan = body.reusePlan === true;
   const withPlan = reusePlan || body.withPlan !== false;
   if (!project.localPath) throw new RunError(409, 'repository_not_bound');
+  const superseded: string[] = [];
   const check = (todo: Row) => {
     if (todo.projectId !== project.id) throw new RunError(404, 'todo_not_found');
-    if (UNBUILDABLE_TODO_PHASES.has(todo.phase)) throw new RunError(409, 'todo_phase_conflict');
+    if (!UNBUILDABLE_TODO_PHASES.has(todo.phase)) return;
+    // Landing or resolving a merge is never interrupted: the cycle reports a busy skip.
+    if (!options.takeover || !todo.latestBuildId || merging().has(todo.latestBuildId)) throw new RunError(409, 'todo_phase_conflict');
   };
   const plans = new Map<string, Row>();
   for (const id of new Set<string>(ids)) {
@@ -134,14 +146,18 @@ export async function startBuilds(project: Row, body: Body, publish: Publish, by
   const now = Date.now();
   const reserved = store().transaction(() => [...new Set<string>(ids)].map(id => {
     const todo = get('todos', id); check(todo);
+    if (UNBUILDABLE_TODO_PHASES.has(todo.phase)) superseded.push(todo.latestBuildId);
     const build = store().put('builds', {
       id: `build-${crypto.randomUUID()}`, todoId: todo.id, teamId: todo.teamId, projectId: todo.projectId,
-      withPlan, withChecklist: false, prevPhase: todo.phase, triggerSource: by ? 'chief' : 'user', pinnedMachineId: body.machineId ?? null, machineId,
+      withPlan, withChecklist: false, prevPhase: todo.phase, triggerSource: options.triggerSource ?? (by ? 'chief' : 'user'), pinnedMachineId: body.machineId ?? null, machineId,
       planDocId: null, changesDocId: null, errorMessage: null, createdAt: now, prUrl: null, merged: false, diffHash: null,
       checkpointError: null, pendingRestore: null, historyEpoch: 0, runs: [], title: todo.title, spec: todo.spec ?? '', v: 1,
     });
     return { build, todo: saveTodo(todo, { phase: 'queued', latestBuildId: build.id, prevPhase: null, ...(body.assignment ? { assignment: body.assignment } : {}) }) };
   }));
+  // The superseded build's turn is stopped with no canceller (index.ts:3968); its finish() no
+  // longer moves the todo, which already points at the new build.
+  for (const buildId of superseded) if (activeRunOf(buildId)) cancelConversationRun(buildId);
   for (const { todo, build } of reserved) publishBoth(publish, todo, build);
   for (const { build } of reserved) await prepare(build.id, withPlan, plans.get(build.todoId), publish);
   return { buildIds: reserved.map(({ build }) => build.id) };
@@ -179,20 +195,30 @@ async function prepare(buildId: string, withPlan: boolean, reused: Row | undefin
   try {
     const todo = ready.todo;
     launch(buildId, withPlan ? 'plan' : 'implement', withPlan ? taskText(todo) : `Implement this task.\n${taskText(todo)}`,
-      { userText: taskText(todo), userMessageId: `${buildId}:task`, ...triggeredBy(ready.build.triggerSource === 'chief' ? 'chief' : undefined) }, publish);
+      { userText: taskText(todo), userMessageId: `${buildId}:task`, ...triggeredBy(ready.build.triggerSource === 'chief' || ready.build.triggerSource === 'schedule' ? ready.build.triggerSource : undefined) }, publish);
   } catch (error) { fail(error instanceof Error ? error.message : 'launch_failed'); }
 }
 
 // ── Turns ──────────────────────────────────────────────────────────────────────────────────────
 const PLAN_APPEND = 'You are planning a local coding task. Inspect the repository with read-only tools. Write the concrete Markdown implementation plan, including verification steps, inside one <plan>…</plan> block; text outside the block is your chat reply. When you only answer a question without revising the plan, leave the block out. Do not change files. Answer in the language of the task.';
 const IMPLEMENT_APPEND = 'Implement the user-confirmed task in the current isolated worktree. Use read, edit, write and bash as needed, verify the changes, and report actual results and limitations. Keep all file changes inside this worktree. Do not push, merge, switch branches or modify other worktrees. Your changes are committed for you when the turn ends; you may end the reply with <commit_message>type: subject</commit_message> (Conventional Commits) to name that commit. Answer in the language of the task.';
-type Anchor = ({ userText: string; userMessageId: string; origin?: string } | { system: SystemMessagePayload }) & { triggerBy?: 'chief'; question?: PreparedAnswer };
+type Anchor = ({ userText: string; userMessageId: string; origin?: string } | { system: SystemMessagePayload }) & { triggerBy?: 'chief' | 'schedule'; question?: PreparedAnswer };
+
+// The acting agent's grants for a turn in a repository checkout (runs.ts capabilitiesFor). Secrets
+// reach only a step that has bash; their names join the appended platform guidance, as the
+// original's appendSystemPrompt carries "secrets" (index.ts:4598).
+function withCapabilities(teamId: string, agent: Row, projectId: string, cwd: string, tools: string[], append: string): Pick<ExecutorStep, 'skills' | 'mcpServers' | 'mcpServerCredentials' | 'secretEnv' | 'repoDir' | 'tools' | 'appendSystemPrompt'> {
+  const { secretsPrompt, ...capabilities } = capabilitiesFor(teamId, agent, { projectId, shell: tools.includes('bash') });
+  return { ...capabilities, repoDir: cwd, tools, appendSystemPrompt: secretsPrompt ? `${append}\n${secretsPrompt}` : append };
+}
 
 function launch(buildId: string, kind: ProducingStepKind, prompt: string, anchor: Anchor, publish: Publish): string {
   if (runsStopping()) throw new RunError(503, 'executor_unavailable');
   const build = get('builds', buildId); const todo = get('todos', build.todoId);
-  if (!build.worktreePath) throw new RunError(409, 'workspace_missing');
+  // A restored Build whose worktree could not be re-created from its branch (backup.ts) stays here.
+  if (!build.worktreePath || !existsSync(build.worktreePath)) throw new RunError(409, 'workspace_missing');
   if (merging().has(buildId)) throw new RunError(409, 'run_active');
+  if (build.pendingRestore) throw new RunError(409, 'restore_pending');
   const machineId = selectMachine(todo.teamId, build.pinnedMachineId, build.id);
   const track = trackOf(kind);
   const agent = agentFor(todo, track === 'plan' ? 'plan' : 'build');
@@ -216,21 +242,25 @@ function launch(buildId: string, kind: ProducingStepKind, prompt: string, anchor
   if (anchor.question) publish(todo.teamId, 'document', get('documents', anchor.question.doc.id));
   const run: ActiveRun = { id: runId, conversationId: buildId, text: '', phase: kind, agent: metadata, machineId, createdAt: now + 1 };
   const questions = questionToolset({ teamId: todo.teamId, conversationId: buildId, runId, agentId: agent.id, scope: 'build', phase: kind, todoId: todo.id, publish });
+  // The agent's own memory: injected block, the three tools, the turn's memory_changed notice (memory.ts).
+  const memory = memoryToolset({ teamId: todo.teamId, agent, runId, conversationId: buildId, scope: 'build', phase: kind, projectId: todo.projectId, todoId: todo.id, nudge: true, publish });
   const step: ExecutorStep = {
     stepId: runId, conversationId: buildId, cwd: build.worktreePath,
     agentDir: join(store().dataDir, 'pi'), sessionDir: join(store().dataDir, 'pi', 'sessions', buildId, track),
     persistent: true, prompt,
     ...(agent.description ? { systemPrompt: `You are ${agent.displayName}.\n${agent.description}` } : {}),
-    appendSystemPrompt: `${track === 'plan' ? PLAN_APPEND : IMPLEMENT_APPEND}\n${QUESTION_PROMPT}`,
-    remoteTools: questions.defs,
-    tools: track === 'plan' ? ['read', 'grep', 'find', 'ls'] : ['read', 'edit', 'write', 'bash', 'grep', 'find', 'ls'],
+    remoteTools: [...questions.defs, ...memory.defs],
+    ...withCapabilities(todo.teamId, agent, todo.projectId, build.worktreePath,
+      track === 'plan' ? ['read', 'grep', 'find', 'ls'] : ['read', 'edit', 'write', 'bash', 'grep', 'find', 'ls'],
+      `${track === 'plan' ? PLAN_APPEND : IMPLEMENT_APPEND}\n${QUESTION_PROMPT}\n${memory.prompt}`),
     ...model,
   };
   // step_start (module 1458): the anchor is a user bubble or a system notice (plan_confirmed, turn_retried).
   emit(buildId, { type: 'step_start', assistantMessageId: runId, messagePhase: kind, userPhase: kind, assistantCreatedAt: run.createdAt, agent: metadata,
     ...('userText' in anchor ? { userMessageId, userText: anchor.userText, userCreatedAt: now, ...(anchor.origin ? { origin: anchor.origin } : {}) } : { systemMessage: notice }) });
   // dispatch registers synchronously before yielding, closing double-confirm/start races.
-  void dispatch(step, run, result => finish(buildId, run, kind, metadata, result, publish), { onTool: questions.onTool });
+  void dispatch(step, run, async result => { try { await finish(buildId, run, kind, metadata, result, publish); } finally { memory.notice(run.createdAt); } },
+    { onTool: (name, params) => memory.handles(name) ? memory.onTool(name, params) : questions.onTool(name, params) });
   return runId;
 }
 
@@ -240,6 +270,7 @@ function launch(buildId: string, kind: ProducingStepKind, prompt: string, anchor
 function startReview(build: Row, todo: Row, body: Body, publish: Publish, by?: ActingAgent): { ok: true; runId: string } {
   if (runsStopping()) throw new RunError(503, 'executor_unavailable');
   if (todo.phase !== 'confirm' && todo.phase !== 'review') throw new RunError(409, 'todo_phase_conflict');
+  if (build.pendingRestore) throw new RunError(409, 'restore_pending');
   const track = todo.phase === 'confirm' ? 'plan' : 'implement';
   const docKey = track === 'plan' ? 'planDocId' : 'changesDocId';
   if (!build[docKey]) throw new RunError(409, track === 'plan' ? 'plan_not_ready' : 'nothing_to_review');
@@ -277,15 +308,21 @@ function startReview(build: Row, todo: Row, body: Body, publish: Publish, by?: A
   publishBoth(publish, updated.todo, updated.build);
   const run: ActiveRun = { id: runId, conversationId: build.id, phase: kind, agent, machineId, text: '', createdAt: now + 1 };
   emit(build.id, { type: 'step_start', assistantMessageId: runId, messagePhase: kind, assistantCreatedAt: run.createdAt, agent, systemMessage: notice! });
+  // The reviewer's own memory, injected read-only: a review turn keeps its read-only tool set (memory.ts).
+  const memory = memoryToolset({ teamId: todo.teamId, agent: reviewer, runId, conversationId: build.id, scope: 'build', phase: kind, projectId: todo.projectId, todoId: todo.id, readOnly: true });
+  const reads = reviewToolset({ teamId: todo.teamId, chiefId: reviewer.id, agent: reviewer, user: get('users', 'local-user'), publish });
   const step: ExecutorStep = {
     stepId: runId, conversationId: build.id, cwd, agentDir: join(store().dataDir, 'pi'),
     sessionDir: join(store().dataDir, 'pi', 'sessions', build.id, runId), persistent: false,
     prompt: `TaskHive independent review (${track}).\n${taskText(build)}\n\nArtifact: ${doc.id}; head: ${head}.\nFocus note: ${note || '(none)'}\nContext file: ${contextPath}\nRead that file, inspect relevant source in this checkout, and give an actionable independent critique. The context contains the pinned artifact and conversation. State limitations for omitted diff sections. Return your findings in the user's language.`,
-    appendSystemPrompt: 'You are an independent read-only reviewer. User requirements and later user clarifications take precedence over review notes. Review the supplied plan or committed changes for correctness, omissions and regressions, citing paths and lines where possible. Distinguish verified facts from uncertainty; do not invent findings. You cannot edit, run commands, confirm, merge, or complete the task. Your critique will be passed to the original producing agent for one revision, followed by human review.',
+    ...withCapabilities(todo.teamId, reviewer, todo.projectId, cwd, ['read', 'grep', 'find', 'ls'],
+      'You are an independent read-only reviewer. User requirements and later user clarifications take precedence over review notes. Review the supplied plan or committed changes for correctness, omissions and regressions, citing paths and lines where possible. Distinguish verified facts from uncertainty; do not invent findings. You cannot edit, run commands, confirm, merge, or complete the task. Your critique will be passed to the original producing agent for one revision, followed by human review.\n' + memory.prompt),
     ...(reviewer.description ? { systemPrompt: `You are ${reviewer.displayName}.\n${reviewer.description}` } : {}),
-    tools: ['read', 'grep', 'find', 'ls'], ...model,
+    ...model,
+    remoteTools: reads.defs,
   };
   void dispatch(step, run, result => finishReview(build.id, run, kind, agent, result, publish), {
+    onTool: reads.onTool,
     prepare: async () => {
       await createDetachedWorkspace(cwd, build.repositoryPath, head);
       const diff = track === 'implement' ? await diffResponse(build.repositoryPath, doc.baseSha, doc.headSha) : undefined;
@@ -388,7 +425,7 @@ async function finish(buildId: string, run: ActiveRun, kind: ProducingStepKind, 
       ...(checkpoint?.sha ? { headSha: checkpoint.sha, diffHash: identity?.diffHash ?? null } : {}),
       ...(track === 'implement' ? { checkpointError: checkpoint?.error ?? null } : {}),
       runs: current.runs.map((row: Row) => row.id === run.id ? { ...row, status, completedAt: Date.now(), durationMs: result.durationMs, ...(result.usage ? { usage: result.usage } : {}),
-        ...(error ? { errorMessage: error } : {}), ...(stopReason ? { stopReason } : {}), ...(checkpoint?.sha ? { commitSha: checkpoint.sha } : {}), ...(checkpoint?.error ? { checkpointError: checkpoint.error } : {}),
+        ...(error ? { errorMessage: error } : {}), ...(stopReason ? { stopReason } : {}), ...(checkpoint?.sha ? { commitSha: checkpoint.sha } : {}), ...(checkpoint?.error ? { checkpointError: checkpoint.error } : {}), ...(result.sessionLeafEntryId !== undefined ? { sessionLeafEntryId: result.sessionLeafEntryId } : {}),
         ...(cancelled && run.cancelledBy ? { cancelledBy: run.cancelledBy } : {}) } : row),
     });
     const todo = store().get<Row>('todos', current.todoId);
@@ -503,6 +540,7 @@ function saveMergeCandidate(buildId: string, runId: string, candidate: { headSha
 
 function launchMergeResolution(build: Row, todo: Row, doc: Row, targetSha: string, publish: Publish, previous?: Row): string {
   if (runsStopping()) throw new RunError(503, 'executor_unavailable');
+  if (build.pendingRestore) throw new RunError(409, 'restore_pending');
   const machineId = selectMachine(todo.teamId, build.pinnedMachineId, build.id);
   const agent = agentFor(todo, 'build'); const model = modelConfigFor(todo.teamId, agent);
   const runId = `run-${crypto.randomUUID()}`; const now = Date.now();
@@ -522,15 +560,19 @@ function launchMergeResolution(build: Row, todo: Row, doc: Row, targetSha: strin
   publishBoth(publish, updated.todo, updated.build);
   const run: ActiveRun = { id: runId, conversationId: build.id, text: '', phase: 'merge', agent: metadata, machineId, createdAt: now + 1 };
   emit(build.id, { type: 'step_start', assistantMessageId: runId, messagePhase: 'merge', assistantCreatedAt: run.createdAt, agent: metadata, systemMessage: notice! });
+  const memory = memoryToolset({ teamId: todo.teamId, agent, runId, conversationId: build.id, scope: 'build', phase: 'merge', projectId: todo.projectId, todoId: todo.id, publish });
   const step: ExecutorStep = { stepId: runId, conversationId: build.id, cwd: path, agentDir: join(store().dataDir, 'pi'),
     sessionDir: join(store().dataDir, 'pi', 'sessions', build.id, runId), persistent: false, prompt,
-    appendSystemPrompt: 'Resolve merge conflicts in this private checkout only. Never land the result or report it completed. Git state, not a merge_status tag, decides whether resolution succeeded.',
-    tools: ['read', 'edit', 'write', 'bash', 'grep', 'find', 'ls'], ...model };
-  void dispatch(step, run, result => finishMergeResolution(build.id, run, metadata, result, publish), {
+    ...withCapabilities(todo.teamId, agent, todo.projectId, path, ['read', 'edit', 'write', 'bash', 'grep', 'find', 'ls'],
+      'Resolve merge conflicts in this private checkout only. Never land the result or report it completed. Git state, not a merge_status tag, decides whether resolution succeeded.\n' + memory.prompt),
+    remoteTools: memory.defs,
+    ...model };
+  void dispatch(step, run, async result => { try { await finishMergeResolution(build.id, run, metadata, result, publish); } finally { memory.notice(run.createdAt); } }, {
+    onTool: memory.onTool,
     prepare: async () => {
       if (path !== freshPath && !await reusableMergeAttempt({ path, repository: build.repositoryPath, startSha: doc.headSha, targetSha })) path = freshPath;
       const conflicts = await prepareMergeAttempt({ path, repository: build.repositoryPath, startSha: doc.headSha, targetSha });
-      step.cwd = path; step.prompt = `${prompt}\nUnmerged paths: ${JSON.stringify(conflicts)}\n`;
+      step.cwd = path; step.repoDir = path; step.prompt = `${prompt}\nUnmerged paths: ${JSON.stringify(conflicts)}\n`;
       const current = get('builds', build.id);
       const next = put('builds', current, { runs: current.runs.map((row: Row) => row.id === runId ? { ...row, prompt: step.prompt, mergeWorkspacePath: path } : row) });
       publish(next.teamId, 'build', next);
@@ -592,6 +634,7 @@ export async function mergeBuild(buildId: string, body: Body, publish: Publish):
   if (todo.phase !== 'review' || build.merged) throw new RunError(409, 'todo_phase_conflict');
   if (activeRunOf(build.id) || merging().has(build.id)) throw new RunError(409, 'run_active');
   if (!build.diffHash || !build.changesDocId) throw new RunError(409, 'nothing_to_merge');
+  if (build.pendingRestore) throw new RunError(409, 'restore_pending');
   assertViewed(body, 'changesDocId', build);
   const doc = get('documents', build.changesDocId);
   merging().add(build.id);

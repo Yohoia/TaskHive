@@ -13,7 +13,7 @@
 | `src/main/utils/quitGuard.ts`, `utils/locale.ts` | 原样复用快捷键防误退与语言选择；运行时退出文案品牌替换为 TaskHive |
 | `src/main/utils/localPath.ts`, `ipc/localPath.ts` | 原样复用路径解析、可执行文件只定位不运行的处理 |
 | `src/main/services/skillScan.ts`, `ipc/skillImport.ts` | 复用技能扫描/导入；仅将缺失 barrel 导入改为已恢复的窄模块 |
-| `src/main/services/localImport.ts` | 保留原版目录/Git 检查，当前仅用于用户选择目录后的检查 |
+| `src/main/services/localImport.ts` | 原版 `todos/desktop/src/main/localImport.ts` 逐字复用（内容一致）。新建项目「导入本地文件夹」用其 `inspectFolder` 读取所选目录（IPC 在 `services/localServices.ts`）；`importFolder`（推送到托管仓库）未调用，`localImport.push` 明确失败 |
 | `src/main/services/downloads.ts` | 原样复用系统下载保存对话框 |
 | `src/main/services/providerDiscovery.ts`, `ipc/providerDiscovery.ts` | 复用原版 IPC 请求校验与转发 |
 | `packages/core/src/providerDiscovery.ts`, `providerVerify.ts` | 复用原版模型发现和提供方验证，修正导入到现有源码文件 |
@@ -30,6 +30,12 @@
 | `packages/types/src/thread.ts` | 同上：CHIEF_THREAD_TITLE_MAX_CHARS 等常量 + ChiefThread 线上形状（依据 API-CONTRACTS §4） |
 | `packages/types/src/avatar.ts`、`attachments.ts` | 同上：AVATAR_STYLES/DEFAULT_AVATAR_STYLE；附件 MIME/kind 表与 marker 正则（逐字保留原型安全 `own` 助手） |
 | `packages/core/src/todoList.ts` | 从原版 bundle 模块 707（todos/web-beautified entry）逐行为恢复：specPreview/todoSearchMatcher/TODO_SORT_KEYS/matchPhaseFilter/recentRunAt/boardCardAt/sortTodos/filterTodos/todoPhaseCounts/resolveSelectedTodos/is*/mergedTodoDraft/mergeTodos/BULK_SUCCESS_KEY |
+| `packages/types/src/memory.ts` | 从证据 barrel 提取 Agent 记忆常量、`AgentMemoryEntry`、`ProjectCommit`、`summarizeMemoryOps`（行号已注释）；服务端 `memory.ts` 与 renderer `lib/memory.ts` 共用 |
+| `packages/types/src/attachments.ts`（阶段 5 追加） | 从证据 barrel 提取 IMAGE_ACCEPT/ATTACHMENT_ACCEPT、attachmentPreview、resolveUploadMimeType、两档上限与 maxBytesForExt、ATTACHMENT_KEY_RE、DOWNLOAD_GRANT_TTL_SECONDS（index.ts:3236–3381，行号已注释）；上传压缩三参数取自 entry 模块 ~71956 |
+| `src/renderer/lib/attachments.ts`、`components/attachments/*` | 按原版模块 1117（上传与压缩）、1170–1172（输入框附件、选择文件、粘贴/拖放）、1209/1211（附件条与元数据行）、1210（预览缓存）、1252（查看器）的行为自写，未拷贝 bundle 代码；附件图标几何取自模块 962。直接调用已恢复的 `packages/core/src/attachments.ts` |
+| `packages/types/src/cards.ts`、`restore.ts`（阶段 5） | 从证据 barrel 提取确认/输入卡载荷与解析、密钥上限（index.ts:2508–2646、2811–2815）、canRestoreInPhase 与 RestoreCheckpoint（1464–1467、1941–2027），行号已注释；restoreAnchors/versionRestorePoint 为重建。服务端 `cards.ts`/`restore.ts` 与 renderer 共用 |
+| `src/renderer/components/todo/ChiefCards.tsx`、BuildConversation/BuildArtifact 的恢复控件 | 按原版模块 1398（ConfirmCard）、1401（InputCard）、1614 恢复按钮、1441 版本菜单的行为自写，未拷贝 bundle 代码；RestoreIcon 几何取自 entry:108895。物理回退复用 executor workspace.ts:729 的 `reset --hard` + `clean -fd` 与 machine truncateSessionFile 的截断规则（本地重写，非原样复用） |
+| `src/renderer/lib/memory.ts`、`components/memory/*` | 按原版模块 748（筛选排序）、751（行 diff + 词级标记）、1395（记忆标签）与通知行的行为自写，未拷贝 bundle 代码 |
 | `packages/core/src/{avatar,markdownExcerpt,attachments,progress}.ts` | 原样恢复源码，仅把 `@tds/types` 裸导入改写到上述窄模块（沿用 skillScan 的先例） |
 | `src/renderer/components/icons.tsx` | 原版无图标库；图标为 bundle 内联 SVG path（entry 109000–111400 段），按原几何数据与默认尺寸重建 |
 | `src/renderer/global.css` + `tailwind.config.js` | 设计 token 逐值取自原版 CSS 构建；字体为原版同两个 woff2 |
@@ -42,11 +48,25 @@
 | TaskHive 文件 | 原版来源与改动 |
 | --- | --- |
 | 依赖 `@earendil-works/pi-coding-agent@1.0.0`、`@earendil-works/pi-ai@1.0.0`（npm，MIT，作者 Mario Zechner） | 原版 machine（`@todos-dev/cli@0.1.69`）锁定的同一版本；源码对照 `../todos/pi-runtime-src` |
-| `src/executor/index.ts` | 按原版 machine 的 `buildStepModelRuntime`/`createSession2`/`attachStreamingSession`（`../todos/machine-beautified/machine-dist.js` ~5035/~24942/~5725）自写：内存凭据、逐步注册服务商、关闭扩展/上下文文件/提示模板，事件折叠成 machine 帧；通信改为 fork IPC |
+| `src/executor/index.ts` | 按原版 machine 的 `buildStepModelRuntime`/`createSession2`/`attachStreamingSession`（`../todos/machine-beautified/machine-dist.js` ~5035/~24942/~5725）自写：内存凭据、逐步注册服务商、关闭扩展/上下文文件/提示模板，事件折叠成 machine 帧；通信改为 fork IPC。阶段 5 起按 runStep ~25120–25188 加入技能、连接与密钥（bash `spawnHook`） |
+| `src/executor/skills.ts` | 按原版 `src/lib/skillCache.ts`、`sessionSkills.ts`（machine-dist.js ~4306–4407、~5534–5550）重写：materializeSkills/chmodTree/removeTree/repoSkillDirs/mergeSessionSkills。改动：文件内容随步骤内联而非签名下载；目录按步骤存放、结束即删，不做 7 天缓存 |
+| `src/executor/mcp.ts` | 按原版 `src/lib/mcpTools.ts`、`mcpSpawn.ts`（machine-dist.js ~4827–5010）重写：mcpToolName/connectMcpServers/mcpToolDefinitions/makeMcpTool/closeMcpConnections，工具名、超时（15 s/60 s）、警告与结果文字照原版。改动：原版用 `@modelcontextprotocol/sdk`（machine 依赖 ^1.29.0，取证副本 1.32.2）的 Client；本地改用 pi 1.0.0 已带的 `@earendil-works/pi-mcp@1.0.0`（`McpClient`/`StdioTransport`/`StreamableHttpTransport`），stdio 基础环境照 SDK 的 `getDefaultEnvironment` 白名单；未实现 desktop 独占租约 |
+| 依赖 `@earendil-works/pi-mcp@1.0.0`（MIT） | 不是新增依赖：它是 pi-coding-agent 1.0.0 的依赖，安装在 `node_modules/@earendil-works/pi-coding-agent/node_modules/` 下（未提升）。执行器从 pi-coding-agent 的位置解析它；`tsconfig.json` 的 `paths` 指向其类型声明 |
+| `src/executor/attachments.ts`、`src/server/attachments.ts` | 按原版 machine `src/lib/images.ts`（downloadImages/saveImages/withImageFiles，machine-dist.js ~6054–6098）与 pi 提示调用（~25270/25327）自写：图片作 pi 图片内容，文档复制到对话目录；纯文本模型的占位由 pi 自身完成（pi-ai transform-messages.ts）。服务端路由按原版 UploadTarget/legacy 上传/预览/原始文件契约以本地目录实现 |
 | `src/shared/executor.ts` | 原版 machine 协议（claim/token/done/heartbeat）的本地裁剪版 |
 | `packages/types/src/modelProvider.ts` 的 `fillModelDefDefaults` 等 | 从证据 barrel `index.ts:2895–2924` 原样提取 |
 | `src/server/{taskRuns,workspace}.ts` | 本地自写调度与 Git 适配；参考 `../executor/src/lib/workspace.ts` 的 conversation worktree 语义。原文件依赖远程 clone/auth/fetch/reset，因此不直接移植；本地仅调用系统 Git 建立 worktree 和读取 Diff，不重置用户目录 |
+| `src/server/repository.ts`、`packages/types/src/repository.ts` | 仓库浏览接口自写（原版托管 Git 服务端未取得）；线上形状从证据 barrel `index.ts:1235–1254、1636–1666` 提取。符号链接约束直接用 Git 自带的 `cat-file --follow-symlinks`，不另写路径解析 |
+| `src/renderer/components/repository/*`、`lib/repository.ts` | 按原版 entry 模块 1487/1490/1491/1492（文件页）、1417/1415/1381/1369/1418/1419（文件源、预览类型、token、下载）、1150/1145（导入面板与来源单选）自写，未复制 bundle 代码；图标 gitBranch/download/folderOpen/back/forward 按原几何数据补入 `icons.tsx` |
 | `src/renderer/components/todo/ExecutionDiff.tsx` | 直接调用已有恢复模块 `packages/core/src/diff.ts` 的 `parseDiff`，不重写 Diff 解析；原路径 `../todos/desktop/packages/core/src/diff.ts`，两者 SHA-256 均为 `ba47223390cab8b06f20fb5d71471792acdba3c53d8b592bfae91ce97f43aa29` |
+
+## 数据备份与恢复的主进程接线（阶段 5，TaskHive 独有）
+
+原版没有用户可见的备份，这部分没有原版来源。`src/main/index.ts` 在本地服务启动后设置 `globalThis.__taskhiveRelaunch = () => { app.relaunch(); app.quit() }`：服务端暂存恢复后调用它，`before-quit` 照常先关闭本地服务与存储，新进程在打开存储前完成目录替换（`src/server/backup.ts`）。未新增 preload bridge 方法；备份文件的保存仍走原样复用的 `services/downloads.ts` 保存对话框，恢复文件的选择用页面里的普通文件输入。加密只用 Node 内置的 `crypto`/`zlib`/`node:sqlite`，没有新增依赖。
+
+## 打包（阶段 5）
+
+`npm run package` → `scripts/package.mjs`：完整构建、生成图标、调用 electron-builder 26.17.0（开发依赖，配置在 package.json 的 `build` 字段）输出 `release/mac-arm64/TaskHive.app`。原版 Todos.app 同样由 electron-builder 打包（包内 `app-update.yml` 与 `ElectronAsarIntegrity`）；本地版不使用原版的 Bundle ID、图标、签名身份和更新源，只做 ad-hoc 签名供本机使用。
 
 ## 本阶段可用能力与边界
 

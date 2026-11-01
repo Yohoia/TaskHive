@@ -105,6 +105,8 @@ export default function ProjectPage() {
   useEffect(() => { if (!me) void loadMe(); }, [me]);
 
   const project = projects.find(row => row.id === id) ?? null;
+  // isUnboundProject (types:1505): provider 'none' has no repository; a linked one shows its files.
+  const bound = !!project && project.provider !== 'none';
   const title = nameParam ?? project?.name ?? t('schedule.project_label');
   const pinned = !!id && (me?.pinnedProjectIds ?? []).includes(id);
   const tags = useMemo(() => allTags.filter(tag => tag.projectId === id), [allTags, id]);
@@ -228,6 +230,17 @@ export default function ProjectPage() {
       <View className="flex h-11 flex-row items-center gap-1 border-b border-line px-4">
         <DrawerButton />
         <Text className="min-w-0 flex-1 text-sm font-semibold text-content" numberOfLines={1}>{title}</Text>
+        {bound ? (
+          // Module 1501's IconTabs: a bound project switches between its files and its tasks.
+          <View className="mr-1 flex flex-row items-center rounded-md bg-surface-secondary p-0.5">
+            <Pressable accessibilityRole="tab" accessibilityLabel={t('file_browser.title')} onPress={() => router.push(`/project/${id}/files`)} className="h-6 w-7 items-center justify-center rounded">
+              <Icon name="folder" size={14} className="text-content-tertiary" />
+            </Pressable>
+            <View accessibilityRole="tab" accessibilityLabel={t('project.tab_tasks')} accessibilityState={{ selected: true }} className="h-6 w-7 items-center justify-center rounded bg-surface-elevated shadow-sm">
+              <Icon name="list" size={14} className="text-content" />
+            </View>
+          </View>
+        ) : null}
         <HeaderIconButton label={t('sidebar.new_task')} onPress={() => openNewTodo(id ?? null)}><Icon name="plus" size={15} /></HeaderIconButton>
         <HeaderIconButton
           label={t(pinned ? 'project.unpin' : 'project.pin')}
@@ -239,7 +252,7 @@ export default function ProjectPage() {
         <HeaderIconButton label={t('project.settings')} onPress={() => router.push(`/project/${id}/settings`)}><Icon name="settings" size={16} /></HeaderIconButton>
       </View>
 
-      {project ? (
+      {project && !bound ? (
         <View className="px-4 pt-3">
           <View className="flex flex-row flex-wrap items-center gap-x-4 gap-y-2.5 rounded-xl border border-indigo-500/30 bg-indigo-500/5 px-4 py-3.5">
             <View className="h-9 w-9 items-center justify-center rounded-full bg-indigo-500/10 text-indigo-500"><Icon name="folder" size={16} /></View>

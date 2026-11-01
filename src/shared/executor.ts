@@ -25,6 +25,32 @@ export interface ExecutorProvider {
   models: { id: string; [field: string]: unknown }[];
 }
 
+// A granted skill (MachineStepBase.skills, index.ts:4500). The original ships file metadata plus a
+// claim-signed download url; the local server inlines the stored file contents instead.
+export interface StepSkill {
+  id: string;
+  name: string;
+  description: string;
+  updatedAt: number;
+  files: { name: string; content: string }[];
+}
+
+// A granted connection (StepMcpServerRef, index.ts:3055) and its decrypted credential
+// (StepMcpServerCredential, index.ts:3075 — McpServerStaticCredential, index.ts:2989).
+export interface StepMcpServerRef {
+  id: string;
+  label: string;
+  slug: string;
+  transport: 'http' | 'stdio';
+  url?: string;
+  command?: string;
+  args?: string[];
+}
+export interface StepMcpServerCredential {
+  id: string;
+  credential: { type: 'http'; headers: Record<string, string> } | { type: 'stdio'; env: Record<string, string> };
+}
+
 export interface ExecutorStep {
   stepId: string;
   conversationId: string;
@@ -41,6 +67,20 @@ export interface ExecutorStep {
   remoteTools?: RemoteToolDef[];
   agent: { provider: string; modelId: string; thinkingLevel?: string | null };
   providers: ExecutorProvider[];
+  // The original's createSession2 `repoDir` (step.workspace ? cwd : null): a repository checkout
+  // whose .pi/skills and .agents/skills join the session. Absent for the chief.
+  repoDir?: string;
+  // The acting agent's default skills (AgentActor.skills), materialized per step.
+  skills?: StepSkill[];
+  // Decrypted secret values (name → value), injected only into bash's child-process env.
+  secretEnv?: Record<string, string>;
+  // Granted connections and their credentials; the executor connects and lists their tools.
+  mcpServers?: StepMcpServerRef[];
+  mcpServerCredentials?: StepMcpServerCredential[];
+  // Where `![name](attachment:<key>)` markers resolve (the original's MachineStep.images and the
+  // `attachment` tool, index.ts:4501): the store root, the step's team, and the conversation's
+  // directory for document copies. Set by dispatch (runs.ts) from the conversation.
+  attachments?: { root: string; teamId: string; dir: string };
 }
 
 export type ExecutorFrame =
@@ -60,6 +100,9 @@ export interface ExecutorDone {
   cancelled?: boolean;
   durationMs: number;
   usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd: number };
+  // A persistent step's session leaf when the turn ended (machine turnReport, machine-dist.js:25286);
+  // null = the session is still empty. Absent when no session was opened.
+  sessionLeafEntryId?: string | null;
 }
 
 // A remote tool reply: the server's `{text}` (ok) or `{error}` (not ok); both reach the model as the

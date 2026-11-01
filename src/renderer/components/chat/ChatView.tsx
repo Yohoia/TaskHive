@@ -32,7 +32,10 @@ import { Icon } from '../icons';
 import { anchorBelow, openActionMenu } from '../ContextMenu';
 import { ChiefEmptyState } from './ChiefEmptyState';
 import { SteerQueue } from './SteerQueue';
+import { MemoryNoticeLine, memoryNoticeOf } from '../memory/MemoryChangedNotice';
 import { copyTopicLink, deleteTopic, renameTopic } from './topicActions';
+import { useComposerAttachments, useModelImageSupport } from '../../lib/attachments';
+import { AttachButton, ComposerAttachments, ModelImageNotice, UserBubbleBody } from '../attachments/Attachments';
 
 const CHAT_COLUMN_MAX = 896;
 
@@ -116,9 +119,12 @@ export function ChatHeader({ leading, toggleRoom, chief }: { leading?: ReactNode
   );
 }
 
-function MessageRow({ message, userName, agentName, conversationId, turnBusy }: { message: ChatMessage; userName: string; agentName: string | null; conversationId: string; turnBusy?: boolean }) {
+function MessageRow({ message, userName, agentName, conversationId, turnBusy, superseded }: { message: ChatMessage; userName: string; agentName: string | null; conversationId: string; turnBusy?: boolean; superseded?: boolean }) {
   const { t } = useT();
   const text = String(message.content ?? '');
+  // A chief turn that touched memory ends with the memory_changed notice (memory.ts).
+  const memoryNotice = message.role === 'system' ? memoryNoticeOf(text) : null;
+  if (memoryNotice) return <View className="items-center"><MemoryNoticeLine notice={memoryNotice} /></View>;
   const user = message.role === 'user';
   const docs = user ? [] : parseDocMarkers(text);
   const body = docs.length ? stripDocMarkers(text) : text;
@@ -131,7 +137,7 @@ function MessageRow({ message, userName, agentName, conversationId, turnBusy }: 
         {user ? (
           <View className="max-w-full self-start rounded-lg rounded-tl-sm bg-surface-secondary px-3 py-2">
             {message.origin === 'steer' ? <Text className="mb-1 text-[10px] font-medium text-content-tertiary">{t('chat.steer_bubble')}</Text> : null}
-            <Text selectable className="text-sm leading-6 text-content">{text}</Text>
+            <UserBubbleBody text={text} />
           </View>
         ) : message.isError ? (
           <View className="self-start rounded-lg border border-danger/30 bg-danger/5 px-3 py-2">
@@ -143,7 +149,7 @@ function MessageRow({ message, userName, agentName, conversationId, turnBusy }: 
             <View className="mt-1 flex-row items-center"><TurnStatus end={message as never} /></View>
           </View>
         )}
-        {docs.map(id => <DocumentCard key={id} id={id} conversationId={conversationId} turnBusy={turnBusy} />)}
+        {docs.map(id => <DocumentCard key={id} id={id} conversationId={conversationId} turnBusy={turnBusy} superseded={superseded} />)}
       </View>
     </View>
   );
@@ -184,6 +190,9 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
   const [sending, setSending] = useState(false);
   const inputRef = useRef<TextInput>(null);
   const scrollRef = useRef<ScrollView>(null);
+  // Attachments (paperclip, paste, drop) ride with the typed text; markers join it on send.
+  const files = useComposerAttachments(teamId, inputRef);
+  const imageSupport = useModelImageSupport(teamId, chief?.agentActor ?? null);
   // The thread the first send just created keeps the composer's text.
   const adopted = useRef<string | null>(null);
 
@@ -191,13 +200,13 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
     if (threadId && threadId === adopted.current) {
       adopted.current = null;
     } else {
-      setDraft('');
+      setDraft(''); files.clear();
     }
   }, [threadId]);
 
   const send = async (interrupt = false) => {
-    const content = draft.trim();
-    if (!teamId || !content || sending) return;
+    const content = files.compose(draft);
+    if (!teamId || !content || sending || files.pending) return;
     setSending(true);
     try {
       if (live && threadId) {
@@ -210,7 +219,7 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
           selectThread(target);
         }
       }
-      setDraft('');
+      setDraft(''); files.clear();
     } catch (error) {
       toast.error(localizeApiError(t, error));
     } finally {
@@ -222,7 +231,7 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
   const agentName = chief?.agentActor?.displayName ?? null;
   const column = readingColumn ? { width: '100%' as const, maxWidth: CHAT_COLUMN_MAX, alignSelf: 'center' as const } : { width: '100%' as const };
   const running = !!live;
-  const canSend = !!draft.trim() && !sending;
+  const canSend = (!!draft.trim() || files.markers.length > 0) && !files.pending && !sending;
 
   return (
     <View className="flex-1 bg-surface">
@@ -258,7 +267,7 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
           ) : (
             <ChipsContext.Provider value={chips}>
               <View className="gap-5">
-                {messages.filter(message => message.id !== live?.id).map(message => <MessageRow conversationId={threadId!} turnBusy={!!live} key={message.id} message={message} userName={userName} agentName={agentName} />)}
+                {messages.filter(message => message.id !== live?.id).map((message, index, shown) => <MessageRow conversationId={threadId!} turnBusy={!!live} key={message.id} message={message} userName={userName} agentName={agentName} superseded={shown.slice(index + 1).some(row => row.role === 'user')} />)}
                 {live ? <LiveRow turn={live} agentName={agentName} /> : null}
               </View>
             </ChipsContext.Provider>
@@ -268,7 +277,10 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
 
       <View className="px-3 pb-3 pt-1" style={column}>
         <SteerQueue rows={steerPending} onRetract={messageId => void retractSteer(messageId).catch(error => toast.error(localizeApiError(t, error)))} />
+        {files.hasImage && imageSupport.takes === false ? <ModelImageNotice model={imageSupport.label} agentId={chief?.agentActor?.id} /> : null}
+        <ComposerAttachments markers={files.markers} onRemove={files.remove} />
         <View className="flex-row items-end gap-2 rounded-xl border border-line bg-surface-inset px-3 py-2">
+          <AttachButton onPress={files.pick} disabled={!teamId || sending} />
           <TextInput
             ref={inputRef}
             autoFocus={readingColumn && drafting}

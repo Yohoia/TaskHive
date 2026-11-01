@@ -114,6 +114,8 @@ export type SystemMessagePayload =
   | { kind: 'todo_closed'; name?: string; actorId?: string; agent?: string; agentId?: string }
   | { kind: 'todo_reopened' }
   | { kind: 'turn_retried'; error?: string }
+  // index.ts:3572: a rewind whose restore step kept failing was given up (recordRestoreFailure).
+  | { kind: 'restore_failed'; error: string }
 
 // index.ts:3815–3830. Metadata is hidden from chat; Git remains authoritative for merge state.
 export type MergeStatus = 'clean' | 'resolved'

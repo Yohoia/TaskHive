@@ -20,7 +20,8 @@
     "test": "node --test tests/unit/*.test.mjs tests/integration/*.test.mjs",
     "test:e2e": "npm run build && electron tests/e2e/smoke-electron.cjs",
     "test:task": "npm run build && electron tests/e2e/smoke-task.cjs",
-    "test:routes": "npm run build && electron tests/e2e/smoke-routes.cjs"
+    "test:routes": "npm run build && electron tests/e2e/smoke-routes.cjs",
+    "package": "node scripts/package.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.0.0",
@@ -33,7 +34,46 @@
     "@types/node": "^24.0.0",
     "@types/react": "^19.2.0",
     "electron": "44.1.1",
+    "electron-builder": "26.17.0",
     "esbuild": "0.28.2",
     "typescript": "^5.9.3"
+  },
+  "build": {
+    "appId": "local.taskhive.desktop",
+    "productName": "TaskHive",
+    "copyright": "Personal study build — not for distribution",
+    "directories": {
+      "output": "release",
+      "buildResources": "out/build-resources"
+    },
+    "asar": false,
+    "files": [
+      "out/main/**",
+      "out/preload/**",
+      "out/server/**",
+      "out/executor/**",
+      "out/renderer/**",
+      "out/next/**",
+      "out/next-app/**",
+      "!out/next/cache/**",
+      "package.json"
+    ],
+    "mac": {
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "out/build-resources/icon.icns",
+      "category": "public.app-category.developer-tools",
+      "minimumSystemVersion": "13.0",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false
+    },
+    "publish": null
   }
 }

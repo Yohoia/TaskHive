@@ -106,7 +106,7 @@ data: {"type":"ping","seq":1}
 | `POST /api/todos/:id/{complete,reset,uncomplete,reopen,close}`（模块 1451 entry:177371–177536，模块 1612 entry:208855） | 返回裸 Todo。`complete`：拒绝 `isCompleteRejectedPhase`、queued 和进行中的轮次；记录 `prevPhase`，有未合并 diff 时系统消息 `todo_completed{unmerged:true, branch}`。`close`：拒绝 `isCloseRejectedPhase`。`uncomplete`（仅 done）/`reopen`（仅 closed）回到 `uncompleteTargetOf`（`prevPhase`，否则有 Build 为 review、无 Build 为 todo）。`reset`：仅 `isResettablePhase`，先停止进行中的轮次，删除该 todo 的全部 Build/消息/文档，回到 `todo` 且 `latestBuildId:null` |
 | `GET /api/builds/:id` | 裸 Build（types:1962–2039）：`id, todoId, withPlan, withChecklist, prevPhase, triggerSource:'user', pinnedMachineId:null, planDocId, changesDocId, errorMessage, createdAt, prUrl:null, merged, diffHash, checkpointError, pendingRestore:null, historyEpoch:0, v`；无 `status`。本地附加字段：`worktreePath, branch, baseSha, headSha, repositoryPath, defaultBranch, mergedSha?, runs[]`（BuildRun types:4010：`id, phase, status, agent, createdAt, completedAt, durationMs, usage, errorMessage, stopReason, commitSha, cancelledBy`，另有本地 `startSha`、`prompt`） |
 | `GET /api/documents/:id` | `{id, kind:'plan'\|'changes', content, version, buildId, createdAt, agentId, runId}`；changes 另有 `content:'', headSha, baseSha, diffHash, changesSummary{files[{path,additions,deletions}],additions,deletions}`（types:2049–2097）。本地附加 `todoId, teamId`。缺失 404 |
-| `GET /api/documents/:id/versions`（entry:113636） | `{versions}`：同一 Build 同 kind 的文档，按 `version` 倒序 |
+| `GET /api/documents/:id/versions`（entry:113636） | `{versions}`：同一 Build 同 kind 的文档，按 `version` 倒序；阶段 5 起每个版本可带 `restoreMessageId`（见「检查点回退」） |
 | `GET /api/documents/:id/diff[?against=:docId]`（模块 1423 entry:171713） | DiffResponse（types:2735–2765）`{isGit, files[{path, additions, deletions, patch, canExpand?, omitted?}], mergeBaseSha, headSha, unavailableReason?}`。changes：真实 `git diff -M -U3 baseSha headSha`（或 `against` 文档的 headSha），`patch` 为单文件 `diff --git` 段，可直接给 `packages/core/src/diff.ts parseDiff`；单文件超 500 KB 只留头部并标 `omitted:'too_large'`，总量超 2 MB 后标 `omitted:'budget', canExpand:true`；git 无法回答时 `unavailableReason:'unavailable'`。plan：必须带 `against`（同 Build 的另一版计划，entry:209362），用 `git diff --no-index` 比较 Markdown，`isGit:false`，路径 `plan.md` |
 | `GET /api/documents/:id/diff/file?path=[&against=]`（entry:171734） | 单个全上下文 DiffFile（无 `canExpand`）；文件不在 diff 中 404 |
 
@@ -146,12 +146,27 @@ data: {"type":"ping","seq":1}
 
 | 请求 | 输入与结果 |
 | --- | --- |
-| `POST /api/projects/:id/repository` | `{localPath}`，必须为已有提交的本机 Git 根目录绝对路径；返回带 `localPath, provider:'local', defaultBranch`（当前检出分支）的 Project。原版没有本机路径项目。有 queued/planning/building 任务时 409 `run_active`；异步 Git 检查后在同一事务内复查 |
+| `POST /api/projects/:id/repository` | `{localPath}`，必须为已有提交的本机 Git 根目录绝对路径；返回带 `localPath, provider:'local', defaultBranch`（当前检出分支）的 Project。原版没有本机路径项目。有 queued/planning/building 任务时 409 `run_active`；异步 Git 检查后在同一事务内复查。错误：非绝对路径 400 `invalid_repository_path`，不存在 400 `repository_not_found`，非顶层 400 `repository_root_required`，不是 Git 仓库 409 `not_a_git_repository`，没有提交 409 `repository_no_commits`。只读，不写 remote、提交或工作区。新建项目的「导入本地文件夹」先按原版 `POST /api/projects {provider:'platform',teamId,name}` 建项目，再调用本接口 |
+| `PATCH /api/projects/:id {defaultBranch}` | 已关联仓库时必须是该仓库 `refs/heads` 下的分支，否则 400 `invalid_branch` |
 
 已移除的旧本地端点：`/api/todos/:id/{start,confirm,changes,revise-plan,stop}`、`GET /api/todos/:id/builds`、`GET /api/builds/:id/{diff,events}`。原版没有对应接口：Diff 从 changes 文档读取，工具日志在会话流中。
 
 
-`/branches`、`/tree?ref=`、`/commits?ref=`、`/file?path=`、`/raw/:token/` 是独立真实 Git 能力；框架阶段未实现时应明确错误，不能提供虚假仓库内容。
+### 仓库浏览（阶段 5，`src/server/repository.ts`）
+
+原版消费点：项目文件页 ProjectFilesView（entry 模块 1487）、FileSource（1417）、usePreviewToken（1369）、downloadRepoFile（1418）、设置页分支行（1514）。形状见 `packages/types/src/repository.ts`（证据 index.ts:1235–1254、1636–1666）。全部为 GET，只读已关联仓库的已提交对象（不读工作区）；未关联项目 409 `repo_not_linked`；项目不存在 404。`ref` 为该仓库的分支名或 40 位 SHA，空则用项目 defaultBranch；其他（含 `-` 开头、`~^:` 等）404 `not_found`。路径中有 `..` 段或控制字符 400 `invalid_path`；符号链接经 `git cat-file --follow-symlinks` 在提交树内解析，指向树外 403 `symlink_outside_repository`。
+
+| 请求 | 结果 |
+| --- | --- |
+| `GET /api/projects/:id/branches[?resolve=]` | `{branches, defaultBranch, branchTodos, branchTimes, staleRef?}`。本地构建分支 `taskhive/<buildId>` 经 builds 映射到 todo；`resolve` 指向已不存在的构建分支且同一 todo 有现存最新构建分支时给 `staleRef` |
+| `GET /api/projects/:id/tree?ref=` | `{sha, truncated, entries:[{path,type:'blob'\|'commit',mode,size\|null}]}`，`ls-tree -r -l`，超过 20000 条截断 |
+| `GET /api/projects/:id/commits?ref=` | `{resolvedSha, commits:[{sha,shortSha,authorName,authorEmail,authoredAt(秒),subject}], nextCursor}`，每页 30，`nextCursor` 为下一页的 `?ref=` |
+| `GET /api/projects/:id/file?path=[&ref=]` | `text/plain` 正文；目录/不存在 404 `not_found`，超过 1,000,000 字节 413 `too_large`，前 8000 字节含 NUL 422 `binary` |
+| `GET /api/projects/:id/preview-token[?ref=]` | `{token, expiresAt}`：192 位随机 token，绑定项目+仓库+解析后的提交，15 分钟，进程内存 |
+| `GET /api/projects/:id/raw/:token/<path>` | 文件原字节，按扩展名给类型（未知为 octet-stream），上限 200 MB；HTML/SVG 等带 `sandbox allow-scripts; connect-src 'none'` CSP，PDF 不加 sandbox 但不授脚本。token 未知、过期、属于其他项目或项目已换绑：404 `preview_token_invalid` |
+| `GET /api/projects/:id/download?ref=&path=` | 附件下载（`Content-Disposition`）；`bundle=1` 501 `html_bundle_not_available` |
+
+Next 的 catch-all 文件名决定被它从 query 中剔除的键：`pages/api/[...taskhiveRoute].ts`，不能叫 `[...path]`（会吞掉 `?path=`）。
 
 ## 4. Chief、会话
 
@@ -219,8 +234,13 @@ Chief 团队工具（阶段 4，2026-10-31）：
 | `run_review` | 原名 | todoId、审核 agentId（ID/唯一精确名称）、可选 note/thinkingLevel；原入口启动独立审核和一次自动修订，按团队隔离，同一 Chief 轮次每 Todo 最多一次。不确认/合并/完成，也不假装已完成审核 |
 | `message_todo` | 原名 | confirm/review/failed 时以 `origin:'chief'` 发起计划/执行修订；运行中插话与 `interrupt` 拒绝 |
 | `complete_todos` / `close_todos` / `reopen_todos` | 原名 | 走 `/api/todos/:id/{complete,close,uncomplete|reopen}`，提示消息带 `agent/agentId` |
+| `schedules` | 原名（MCP） | 本团队定时规则（可按 `todoId`）：规则 id、周期、时区、下次运行、上次触发与结果、机器、Agent |
+| `schedule_todo` | 原名（MCP） | `{todoId,kind,minute?,hour?,weekday?,at?(ISO 8601，无偏移时按 tz 墙钟),tz?(缺省为用户时区),machineId?,agentId?,thinkingLevel?}`；仅 owner。`scheduleId` 编辑已有规则为重建（依据 changelog「The chief and the schedule tools can create or edit a rule」）。错误 not_owner/schedule_limit/time_past/agent_not_in_team 转成文字；结果回报下次运行时间 |
+| `unschedule_todo` | 原名（MCP） | `{todoId,scheduleId?}`；缺 `scheduleId` 时删该 todo 全部规则；仅 owner |
 
-未提供（不注册，提示词中写明）：`merge_builds`、`schedules`/`schedule_todo`/`unschedule_todo`、`issues`/`pull_requests`/`workflow_runs`、密钥与连接工具、`machines`、`skills`、`watch_todos`/`set_wake`、`update_topic_brief`、建项目/Agent。
+Chief 提示加入「按用户明确要求设定定时、自己的主意先问」（llms-full.txt「Schedules」「Chief › Scheduling in plain words」）以及用户时区和当前时间行（changelog「Chief: time awareness」）。本地时区取服务端进程时区（桌面版即用户本机）。原版定时后自动关注该 todo 并回报到主题，本地未实现（无 watches）。
+
+未提供（不注册，提示词中写明）：`merge_builds`、`issues`/`pull_requests`/`workflow_runs`、密钥与连接工具、`machines`、`skills`、`watch_todos`/`set_wake`、`update_topic_brief`、建项目/Agent。
 
 - Chief 提示（重建自 llms-full.txt「Chief」）：只编排不写代码；进度靠工具查询；用户要求才运行，自己的主意先用 ask_user 问答卡询问；`confirm_builds` 只在用户最新消息批准时调用；spec 四段式（原话引用、带来源的事实、带来源的约束、待定问题）；todo/项目用 `[#seq](todo:id)` / `[名称](project:id)` 标记引用；明确列出本地不可用的能力。
 - `/messages` 的 `chips`（ChipRefs，types:3984）：按消息中的 `todo:`/`project:`/`skill:`/`doc:` 标记批量解析，只解析会话所属团队的实体；todos 附 `projectName`。前端：`components/todo/RefChip.tsx`（原版 ContentMarkdown 的 chip：todo 显示 TodoMention 图标+序号，项目显示项目徽标+名称，文档显示文档图标+标签），`components/chat/TurnTrailer.tsx`（TurnTrailer/ThinkingBlocks/TurnStatus：流式时转圈+耗时+tracePreview，展开为 `$ 工具 详情` 列表；结束为「完成 Ns」/「已被 X 停止」/截断提示）。悬停卡片未实现。
@@ -238,7 +258,31 @@ Chief 团队工具（阶段 4，2026-10-31）：
 - Chief 的 close_question{docId,note} 只撤回本主题尚未回答的卡片，保存 closedAt/closedNote、展示撤回原因；不能撤回其他主题、其他团队或已回答卡片。撤回不伪造答案。删除 Chief 主题也清理其文档，重置 Build 沿用既有文档清理。
 - UI 共享 DocumentCard/QuestionCard，显示单选、多选提示、自填、提交前完整性校验、已回答即时折叠与展开只读。草稿仅在当前 renderer 会话的正常路由导航间保留，未提交不写数据库；完整刷新会清除草稿。问题原文和已提交答案跨重启保存。终态不继续轮询；接收 document 团队事件与未答卡片的轻量定时刷新。旧 Build 卡片不可回答，其他会话引用只读。
 
-范围：不向独立审核或合并冲突临时轮开放 ask_user；这些轮次保留既有失败/人工审阅路径。Chief 转发卡片的跨会话直接代答、监控唤醒、问题通知和 restore 回卷未接入。平台只校验选择合法与轮次边界，不能保证真实模型提出问题的质量；测试模型为本机确定性端点。
+范围：不向独立审核或合并冲突临时轮开放 ask_user；这些轮次保留既有失败/人工审阅路径。Chief 转发卡片的跨会话直接代答、监控唤醒、问题通知未接入；Build 回退会重新打开被删轮回答的问题卡（阶段 5「检查点回退」），Chief 主题回退未接入。平台只校验选择合法与轮次边界，不能保证真实模型提出问题的质量；测试模型为本机确定性端点。
+
+### 确认卡与输入卡（阶段 5）
+
+原版依据：types:2049（DocumentKind）、2508–2531（ConfirmItem/ConfirmPayload/InputPayload/SetSecretInput）、2566–2573（UpdateTeamInput）、2639–2646、2811–2815（密钥上限）；web ConfirmCard 模块 1398（`POST /api/documents/:id/decision {decision}` → `{failed?}`，entry:167295）、InputCard 模块 1401（`POST /api/documents/:id/input {decision,…}`，entry:167745）、useDecisionRecord 模块 969、ownChiefScope 模块 1399、postChiefStep 模块 1140；llms-full.txt「Document kinds」「Secrets」「Chief」。窄模块 `packages/types/src/cards.ts`；服务端 `src/server/cards.ts`，删除与密钥校验与页面共用 `src/server/resources.ts`。提出卡片的工具定义、条目形状和标“local”的护栏为重建。
+
+- 只在 Chief 主题中出现（原版 ownChiefScope）。远程工具与 ask_user 同一传输：`delete_todos{todoIds}`、`delete_agents{agentIds}`、`delete_secrets{secretIds}`（1–20 个，可带 reason）产生 `kind:'confirm'` 文档 `{action,items[{id,label,subtitle?,detail?}],reason?}`；`set_secret{name,description?,projectId?,secretId?}` 与 `update_team{name?,charter?}` 产生 `kind:'input'` 文档。另有只读 `secrets`（只列名称/id/范围/描述）。提出即结束本轮（endsTurn），不删除任何东西。文档 id `confirm-<runId>`/`input-<runId>`，带 `runId`、`questionScope:'chief'`，复用问答卡的 `[Question](doc:id)` 引用补齐、崩溃修复和主题删除清理。不能删除 Chief 自己运行所用的 Agent。
+- `set_secret` 的参数里没有 value；模型传 value 会被拒绝（pi 参数校验或服务端护栏）。值只经 `/input` 进入，立即用 store 的 AES-GCM 加密写入密钥表；文档、消息、team/会话 SSE、模型请求和数据目录文件都不出现明文（测试逐个扫描）。
+- `POST /api/documents/:id/decision {decision:'confirm'|'cancel'}` → `{ok:true, failed?:[itemId]}`；`POST /api/documents/:id/input {decision:'submit'|'cancel', …}`：set_secret 带 `{value?, description?}`（create 必须有值，update 留空保留原值；≤64 KiB，名称规则/重名/50 条上限同密钥页），返回 `{ok:true, secretId, name}`；update_team 带卡片上的 `{name?, charter?}`，name 写团队，charter 写本团队 Chief。决定写在文档 `answer:[{chosen:['confirmed'|'cancelled'|'submitted']}]`、`answeredAt`，在同一 SQLite 事务中比较并设置，只能用一次：再次提交 409 `card_decided`。确认删除先记录决定再逐项删除，单项失败进 `failed`。
+- 可操作条件：文档属于该 Chief 主题、没有进行中的轮次（409 `run_active`）、对话没有越过它（之后已有用户消息即 409 `card_expired`，对应原版「已过期」）。错误 kind/不存在 404 `document_not_found`，非法 decision 400 `invalid_decision`，其他 input action 501 `input_action_not_available`。
+- 继续对话：与原版一致，客户端在决定成功后把本地化结果（如「已删除任务"…"。」「已添加密钥 X。」「已取消，保留了…」）作为下一条 Chief step 发出，模型在新的一轮里读到。
+
+范围：本地只实现 `delete_todos/delete_agents/delete_secrets` 与 `set_secret/update_team`。原版另有 delete_skills/mcp_servers/providers/topics 与 add/update_mcp_server、add/update_provider、connect_app/github、create_external_project、send_feedback，未接入；Build 对话内的输入卡（原版 send_feedback）同样未接入。管理员限定（needs_admin）在单用户本地版不适用。
+
+### 检查点回退（阶段 5）
+
+原版依据：types:1464–1467（canRestoreInPhase）、1941–1951（RestoreCheckpoint）、2015–2027（pendingRestore/historyEpoch）、3572（restore_failed）；web 模块 718 postRestore（entry:70581）、消息恢复按钮（entry:166697）、版本菜单（模块 1441 entry:175165，`restoreMessageId`）及调用（entry:210325–210355）；机器 executeRestore（machine-dist.js:25400）、prepareConversationWorkspace restoreTo（executor workspace.ts:729：`reset --hard` + `clean -fd`）、truncateSessionFile（machine-dist.js:5476）、turnReport.sessionLeafEntryId（25286）；llms-full.txt「Conversations › Rewinding」「Plans and diffs」。窄模块 `packages/types/src/restore.ts`；服务端 `src/server/restore.ts`。
+
+- `POST /api/conversations/:buildId/restore {toMessageId, documentId?}` → `{ok:true, historyEpoch, restored, error?}`（不含 `status`，避免模块 718 轮询）。`toMessageId` 必须是某一轮的开头消息（用户消息或 `${runId}:system` 通知）；Build 最初的任务消息、未知 id 400 `invalid_restore_point`；AI 审核的修订锚点 `${reviewRunId}:revision` 等同回到审核通知之前。带 `documentId` 时须与该版本的恢复点一致，否则 409 `run_view_outdated`。
+- 仅 confirm/review/failed；有进行中轮次、合并或回退步骤时 409 `run_active`；已合并 409 `restore_submitted`；done 409 `restore_task_completed`；旧 Build 409 `SUPERSEDED_BUILD_ERROR`；Chief 主题 501 `restore_not_available`。
+- 效果：该轮及之后的消息、steer、由这些轮产生的 plan/changes/question 文档删除；被删轮回答的问题卡清除 `answer/answeredAt` 重新打开。`runs` 截到该轮之前，被删轮移到本地 `rewoundRuns`（用量仍计入）。`planDocId/changesDocId` 指向保留的最新版本；`headSha` 为最后保留轮的 checkpoint（丢弃/失败轮为其起点），`diffHash` 按 git 重新计算；阶段由最后保留轮推出（失败轮 → failed，审核 → 其关口，merge → review）。`historyEpoch` +1。
+- 物理回退：Build 记录 `pendingRestore{commitSha, sessions{plan?,implement?}, at}`（本地扩展：每条 pi 会话轨一个叶子，null = 清空），随后立即在本机执行：只在 Build 自己的 worktree（数据目录 `worktrees/` 下、HEAD 在 `taskhive/<buildId>`）`reset --hard` + `clean -fd`，并把对应轨道最新的会话 JSONL 截到该叶子（找不到叶子则只留头部）。用户绑定的仓库、它检出的分支和其他 Build 不动。执行器在每轮结束时回报 `sessionLeafEntryId`，记在 BuildRun 上。失败时 `restored:false`（原版 `chat.restore_failed`：仅对话已回退），每个下一轮/合并/steer 入口先重试；未完成前新轮 409 `restore_pending`；连续 3 次失败后放弃并写 `restore_failed` 系统通知。启动时先完成被打断的回退。
+- `GET /api/documents/:id/versions`（Build 的 plan/changes）每个版本附 `restoreMessageId` = 产生该版本那一轮之后下一轮的开头消息；最新版本在对话继续之前没有（原版提示「已是最新版本」）。UI：用户消息与系统通知行上的恢复图标（RestoreIcon，entry:108895）+ 确认框，恢复后原消息回到输入框；版本菜单里的「恢复到…阶段，保留…v{n}」。
+
+范围：Chief 主题回退、跨机器延迟回退、外部运行时会话、Chief 代为回退、`pendingSessionResumeAt` 未接入。restoreMessageId 的服务端算法为重建。
 
 ### 本地机器登记（阶段 4）
 
@@ -260,6 +304,35 @@ Chief 团队工具（阶段 4，2026-10-31）：
 
 Build.pinnedMachineId 保留显式选择；Build.machineId、BuildRun.machineId 和 Todo.machineId 记录实际机器。review 的机器可单独选择，并进入 reviewRequest 供重试使用；合并冲突轮使用 Build 机器；干净落地仍无需模型或机器启动。Chief 保存选择并在每轮开始检查，run_builds 按 machineId 分组；agents 返回真实可用机器。启动/审核/Chief 使用已有机器选择器，离线或关闭接单的机器不能点选。设备登记不设置 shellEnabled/computerUseEnabled，也不接云端机器、SSH、设备码认证、CLI 常驻服务或外部 Agent 运行时。
 
+### 技能、连接与密钥注入（阶段 5）
+
+服务端组装每个步骤时，把执行该轮的 Agent 的授权解析成原版步骤字段（ModelMachineStep，types:4500–4626），经 fork IPC 的 `run` 消息交给执行器（`src/shared/executor.ts`）。步骤只在内存与 IPC 中，不落盘；解析见 `runs.ts` 的 `capabilitiesFor`，任务轮次经 `taskRuns.ts` 的 `withCapabilities`。
+
+| 字段 | 来源与规则 | 执行器行为（machine-dist.js 对应位置） |
+|---|---|---|
+| `skills[{id,name,description,updatedAt,files[{name,content}]}]` | AgentActor.skills 中本团队的技能行；原版只给文件元数据和签名下载 URL，本地直接内联存储的文件内容。缺 SKILL.md（不区分大小写）的技能跳过 | 每步写入 `<数据目录>/pi/step-skills/<stepId>/<skillId>/`（只读），SKILL.md 统一写作该名；作为 pi Skill（source `tds-skill`、scope `temporary`）经 `skillsOverride` 交给资源加载器（materializeSkills ~4365、createSession2 ~24942）。步骤结束即删除；执行器重启后的首个步骤前清理崩溃遗留。原版按 (id, updatedAt) 缓存 7 天，本地不缓存 |
+| `repoDir` | 任务/审核/合并轮为该轮的检出目录；Chief 无 | 仓库内 `.pi/skills`、`.agents/skills` 经 `additionalSkillPaths` 一并加载；同名时团队技能优先（repoSkillDirs/mergeSessionSkills ~5538）。其他用户级技能不加载（`noSkills`） |
+| `mcpServers[{id,label,slug,transport,url?,command?,args?}]` + `mcpServerCredentials[{id,credential}]` | AgentActor.mcpServers 中本团队、配置完整的连接；凭据在组装时解密：http → `{type:'http',headers}`，stdio → `{type:'stdio',env}`。解密失败的连接没有凭据项。所有轮次（含规划、审核、Chief）都带 | 会话打开前逐个连接（超时 15 s），`tools/list` 后每个工具注册为 pi 直接工具 `mcp__<slug>__<tool>`（截到 64 字符），并加入工具白名单；同名丢弃。无凭据、连接或列表失败只记警告（日志只含 slug 与错误），本轮没有该连接的工具，不使步骤失败（connectMcpServers ~4843、mcpToolDefinitions ~4894）。调用超时 60 s；isError/连接错误以工具文本返回模型（makeMcpTool ~4926）。stdio 进程只继承 HOME/LOGNAME/PATH/SHELL/TERM/USER（Windows 对应集合）与连接自身的 env，看不到执行器环境和密钥。步骤结束、停止、关闭时关闭连接（stdio 进程组 SIGTERM→SIGKILL）；停止发生在连接中途时放弃剩余连接 |
+| `secretEnv{NAME:value}` | 仅给带 `bash` 的步骤（执行、修改、合并冲突轮）。AgentActor.secrets 为 id 列表或 `['*']`（ALL_SECRETS）。可见范围：本团队的团队级密钥 + 本轮所属项目的密钥；同名时项目级覆盖团队级。按 id 授权时只取被授权的那一行。解密失败的密钥跳过 | 只经 bash 工具的 `spawnHook` 合并进子进程环境（~25124）；不进入提示、会话文件、MCP 进程 |
+| `secretNames` → 系统提示 | 与 `secretEnv` 同一集合的名称与说明 | 原版字段 `secretNames{name,description}`（types:4530）的提示措辞不可得；本地写成 `appendSystemPrompt` 末尾的一段自写说明（列出 `- NAME: 说明`，要求只按名称使用、不打印不写入文件），值不进入提示 |
+
+指向已删除或其他团队行的授权在组装时丢弃，不报错（llms-full.txt「Removing a connection」）。流式输出与持久化消息不做脱敏：与原版文档一致，模型若让 bash 打印密钥值，它会出现在工具输出里。Agent 的可选工具授权（`tools`：remote_shell、merge_branch、create_tag、push_branch、create_skill、update_skill，AGENT_CONFIGURABLE_TOOLS）照常保存，但本地尚无这些工具的实现，步骤不注入；Agent 详情页标注了这一点。原版的一键 OAuth 连接、`desktop` 独占租约（`tds mcp-exclusive`）、按对话 `/` 提及附加技能、`skills`/`load_skill` 工具未实现。
+
+### 附件（阶段 5）
+
+附件以 `![名称](attachment:<key>)` 标记写在消息正文和 todo spec 里（types:3170–3412；`packages/types/src/attachments.ts`、`packages/core/src/attachments.ts`），key 为 `attachments/<teamId>/<token>.<ext>`（ATTACHMENT_KEY_RE）。服务端 `src/server/attachments.ts` 在 `api.ts` 解析请求体之前处理以下路由（multipart 二进制不能走通用 `readBody`）：
+
+| 路由 | 请求 | 响应与规则 |
+|---|---|---|
+| `POST /api/uploads/grant` | UploadGrantRequest `{kind:'attachment', teamId, fileName, mimeType, size}` | UploadTarget `{uploadUrl:'/api/teams/<t>/attachments', grant:null, key:''}`（types:3383，无上传 Worker 时的同源路线；key 由下一步铸造，故为空）。类型不在白名单 415 `attachment_unsupported`；超限 413 `attachment_too_large` + `maxBytes`；其他 kind 501 |
+| `POST /api/teams/:t/attachments` | multipart，字段 `file` | `201 {key}`（原版 legacy 路由契约）。类型按 resolveUploadMimeType（先文件名后声明类型）判定；图片 5 MB、文档 20 MB（maxBytesForExt），先查 Content-Length；内容校验：png/jpg/gif/webp/pdf/OOXML(zip)/OLE 魔数，文本类须为合法 UTF-8 且无 NUL，不符 415。本地用户不是该团队成员 404 |
+| `GET /api/attachments/preview?key&name` | | `{key, mode, downloadUrl, sizeBytes, createdAt, token, fileName}`（模块 1210 读取的形状）。`mode` = attachmentPreview(key) ?? `'download'`（原版取值未见，按 PREVIEW_BY_EXT 重建）。key 不合 ATTACHMENT_KEY_RE 400，非成员团队或不存在 404 |
+| `GET/HEAD /api/attachments/raw/<token>/<key>` | `?download=1&name=` 可选 | 读授权 token = HMAC(key, 过期)，有效期 DOWNLOAD_GRANT_TTL_SECONDS（600 s），只对签发它的 key 有效，否则 403。图片按原类型、PDF 按 application/pdf 内联；文本类一律 `text/plain; charset=utf-8` + `sandbox` CSP（html 只显示源码）；Office 只作下载。`download=1` 时 `Content-Disposition: attachment` |
+
+存储：字节在 `<数据目录>/attachments/<teamId>/`（0600），元数据在 `attachments` 集合（id = key）。路径只由合法 key 生成，不会越出该目录。清理：删除 Chief 主题、todo（含 reset 丢弃的 Build）和项目时，先收集其行引用的 key，删除后对已无任何存活行（todo spec、消息、steer、文档、Build 提示、定时模板）引用的 key 删除文件与元数据，并删除执行器为这些对话复制的文档；一天以上无人引用的上传（未发送的草稿、改 spec 时去掉的附件）在之后的上传时清扫（每小时至多一次；`sweepAttachments` 导出供测试注入时钟）（代替原版 referenceStatus pending→orphaned，types:2117）。
+
+到达模型：`dispatch`（runs.ts）为每个步骤设 `ExecutorStep.attachments = {root, teamId, dir}`，团队取自对话（主题或 Build）。执行器 `src/executor/attachments.ts` 在 prompt、steer、续发时解析标记，只认本团队 key：图片作为 pi 图片内容（`session.prompt(text,{images})` / steer 内容数组，machine-dist.js ~25270/25327）；模型 `input` 不含 `image` 时 pi 自己换成 `(image omitted: model does not support images)`（pi-ai transform-messages.ts:12，即 AgentModel.image 注释所说）。文档复制到 `<数据目录>/pi/attachments/<conversationId>/`（不在 worktree 内，不会进检出提交），正文末尾附 `Attachments:` 清单（名称、key、本地副本路径或"已附图片"/"不可用"）；该清单只进模型请求，不进持久化消息。每个步骤带本地 `attachment` 工具（原版同名工具返回 ~10 分钟下载 URL，llms-full.txt Chief 工具表）：图片返回图片内容，文本类返回正文（截 512 KB），PDF/Office 返回本地副本路径并说明本地无文本提取。
+
 ## 5. 资源页面
 
 | 接口 | 响应形状 / 读取字段 | 证据 |
@@ -273,10 +346,10 @@ Build.pinnedMachineId 保留显式选择；Build.machineId、BuildRun.machineId 
 | `GET /api/skills?teamId=:id` | 裸数组 | entry:202305 |
 | `GET /api/teams/:id/skills/:skillId` | 裸 Skill 对象 | entry:200269 |
 | `GET /api/schedules?team=:id` | 裸数组 | entry:204286 |
-| `GET /api/teams/:id/agents/memory-counts` | 对象，id → count，按消费位置继续核对 | entry:191695 |
+| `GET /api/teams/:id/agents/memory-counts` | 对象 `{[agentId]: 未过期条目数}`，没有条目的 Agent 不出现 | entry:191695、206252 |
 | `GET /api/teams/:id/agents/:agentId` | 裸 Agent actor 对象 | entry:191706 |
 | `GET /api/teams/:id/agents/:agentId/tasks` | 裸数组 | entry:191831 |
-| `GET /api/teams/:id/agents/:agentId/memories` | 独立记忆列表契约，待功能实现细化 | entry:165730 |
+| `GET /api/teams/:id/agents/:agentId/memories` | 裸数组 `AgentMemoryEntry[]`，按 updatedAt 新到旧；其余记忆路由见下「Agent 记忆（阶段 5）」 | 模块 1395，entry:165730 |
 
 创建 Agent：`POST /api/teams/:id/agents`，提交 `{displayName,provider,modelId,thinkingLevel,runtime?}`，返回至少 `{id}`。Agent actor 字段包括 `id,type:'agent',displayName,description,runtime,provider,modelId,thinkingLevel,avatarUrl,skills,mcpServers,secrets,locked`。更新 `PATCH` 同一实体路由，`DELETE` 删除后重新载入成员。
 
@@ -286,7 +359,67 @@ Secret 创建：`POST /secrets` 提交 `{name,description,value,projectId?}`；�
 
 Skill 上传：multipart `POST /api/skills` 或 `PUT /api/teams/:id/skills/:skillId`，字段 `teamId,name,description,file`（多个 file，文件名保留相对路径）。证据 entry:201690。Skill 列表渲染直接读取 `files.map(...)`，实体需要 `files:[]`；每项至少 `name`，另有 `name,description,id,updatedAt`。
 
-Schedule 创建：`POST /api/schedules` 提交 `{todoId,...preset,tz,machineId,agent}`；更新 `PATCH /api/schedules/:id` 提交不含 todoId 的同类配置。列表实体读取 `id,todoId,projectId,kind,tz,nextRunAt,lastFiredAt,lastOutcome,machineId,agent`，嵌入 `todo:{id,title,seqNum,phase,ownerId,projectName}`。证据 entry:121123、204133。
+### Agent 记忆（阶段 5）
+
+原版依据：类型 types:2648–2688（`AgentMemoryEntry` 与上限常量，窄模块 `packages/types/src/memory.ts`）、3555–3559/3581–3609/3625（`memory_changed` 通知、`summarizeMemoryOps`）、4066–4069（`BuildRun.memoryOps`）、2788 与 1653（历史 = `{commits: ProjectCommit[], nextCursor}`）；前端模块 1395（AgentMemories：列表、版本、对比、编辑、删除）、748（filter/sort）、751（diffText）、Chief 设置记忆页 entry:164960–164988、通知行 entry:180785–180812；产品文档 llms-full.txt「Memory」「Context and persistence」「Agents」、MCP 表 `agents` 行与 changelog 4329/4472/5030/5098/5107/5145/5189/5190。原版服务端代码不可得：工具描述、`<memory>` 块排版、结果措辞和提示阈值按文档重建。
+
+| 接口 | 行为 |
+|---|---|
+| `GET …/agents/:a/memories` | 该 Agent 在本团队的未过期条目 |
+| `GET …/memories/:m` / `?ref=<sha>` | 当前条目 / 某一版本时的条目；版本不属于该条目 → 404 `memory_version_not_found` |
+| `GET …/memories/:m/history` | `{commits:[{sha,shortSha,authorName,authorEmail,authoredAt(秒),subject}], nextCursor:null}`，新到旧；首项即最新版（前端以 `''` 指代） |
+| `PATCH …/memories/:m` | 管理员；`{title?,content?,reason?}`（≤80 / ≤1200 / ≤500，非空），内容无变化时原样返回；凭据形态 → 400 `memory_credential`；作者为当前用户、subject 带 reason |
+| `DELETE …/memories/:m` | 管理员；`{ok:true}`，连同版本行删除 |
+| `POST …/memories` | 405：人只审核和更正，不手写新条目 |
+
+非管理员写 → 403 `forbidden`；他队/他 Agent 的条目 → 404（`not_found` / `memory_not_found`）。
+
+存储：`memories` 集合一行一条，`memory-versions` 每次写入追加一行（原版是 `_agents` git 仓库里的一文件一 commit；本地 sha 为随机 40 位十六进制，每条最多保留 50 个版本）。过期条目不列出、不计数、不注入，并在该 Agent 下次 save/delete 时清除。删除 Agent 不删除其记忆（与原版一致：保留但不再注入）。
+
+工具（服务端远程工具，与 Chief 工具同一传输）：
+
+| 工具 | 参数 | 规则 |
+|---|---|---|
+| `save_memory` | `memoryId?, title, content, projectId?, expiresAt?` | 新条目需 title+content；带 memoryId 时为改写，缺省字段保留，`projectId:''`/`expiresAt:''` 清除。projectId 须属本团队。拒绝私钥与 `sk-`/`ghp_`/`github_pat_`/`AKIA`/`xox?-` token；满 100 条拒绝并要求合并。结果附用量（条数、注入预算占比，≥80% 时提示整理）与提示：7 天内写 ≥5 次、无 expiresAt 的状态快照（≥2 个 SHA 或 #/PR 编号）、与已有条目字符二元组相似度 ≥0.4、非回环 IP 或密钥文件路径 |
+| `delete_memory` | `memoryIds[1–20]` | 逐条结果；不属于自己的 id 记为未找到 |
+| `memories` | `memoryIds[1–20]?` 或 `query?` | 读全文（用于仅标题行）或列出索引 |
+
+注入：每轮把 `<memory>` 块追加进 `appendSystemPrompt`：执行/规划/修订轮为本项目条目 + 团队级条目，Chief 为全部条目（各注明范围）；按 updatedAt 新到旧，超出 10,000 字符预算后其余降为仅标题行。规划、执行、修订、合并冲突轮和 Chief 轮有三个工具；独立 AI 审核轮只注入记忆、不给工具（保持只读工具集）。执行/规划/修订轮与 Chief 轮在任一上限 ≥80% 时附 `memory_maintenance` 系统提示，按 Agent 限频：24 小时内不重复，此后需比上次提升 20 个百分点，或上次标记满 30 天。
+
+通知：工具调用把 `c|u|d:<id>` 依序记入该轮的 `BuildRun.memoryOps`（Chief 轮在进程内记）；该轮回复写入后，`summarizeMemoryOps` 不为零时写一条 `role:'system'` 消息 `{kind:'memory_changed',agentId,created,updated,deleted}`（id `<runId>:memory`），排在回复之后。Chief 的 `agents` 工具输出每个 Agent 的记忆条数。
+
+前端：Agent 页「记忆」标签与 Chief 设置「记忆」页使用 `components/memory/AgentMemories.tsx`；Build 对话与 Chief 对话以 `MemoryChangedNotice` 渲染通知，链接到该 Agent 的记忆标签；团队页卡片计数读 memory-counts（已有）。
+
+未实现：原版 Chief 的每小时整理唤醒（本地改为在 Chief 下一轮提示中附同一整理提示）、Claude Code 运行时的 MEMORY.md 说明（本地没有外部运行时）、历史分页（本地一次返回全部版本）、编辑/删除的会话引用写入 commit。
+
+### 定时（阶段 5）
+
+原版依据：类型 types:1768–1815（`TodoSchedule`、`TodoScheduleOutcome`，窄模块 `packages/types/src/schedule.ts`）、1432–1434（定时接管未完成 Build）、1957（`triggerSource:'schedule'`）、3961–3968（`triggerBy`、无 actor 的取消）；前端模块 1590（列表 entry:204286，删除 entry:204292，行与结果圆点 entry:204113–204232）、ScheduleEditModal 保存（entry:121115–121131）；产品文档 llms-full.txt「Schedules」「Machines」与 changelog。原版服务端不可得，下表「重建」项为按文档推出的本地实现。
+
+| 请求 | 形状 | 来源 |
+| --- | --- | --- |
+| `GET /api/schedules?team=:id` | 裸数组；每行为规则 + 仅响应字段 `todo:{id,seqNum,title,phase,ownerId,projectName}`，todo 已删时 `null` | 原版 |
+| `POST /api/schedules` | `{todoId,kind,minute?,hour?,weekday?,at?,tz,machineId,agent}` → 201 规则（同列表行形状） | 原版请求；响应形状重建 |
+| `PATCH /api/schedules/:id` | 同上不含 todoId；带 `kind` 时替换整组周期字段，未给的 machineId/agent/tz 保留；`nextRunAt` 从当前时间重算 | 原版请求；合并规则重建 |
+| `DELETE /api/schedules/:id` | `{ok:true}`；todo 已删的孤儿规则任何可见者可删（原版「任务已删除 → 移除」） | 原版 |
+
+字段：`id,teamId,projectId,todoId,kind,minute/hour/weekday|at,tz,machineId,agent{agentId,thinkingLevel?},nextRunAt,lastFiredAt?,lastOutcome?,createdBy,createdAt,updatedAt` 为原版；`v` 与 `lastError`（失败/离线原因码，仅本地诊断与 Chief 读取）为本地。只保存当前 kind 用到的字段（weekday 0=周日）。
+
+错误码：`invalid_kind/minute/hour/weekday/at/agent` 400、`invalid_timezone` 400、`time_past` 400、`agent_not_in_team` 400、`machine_not_found` 404、`todo_not_found`/`schedule_not_found` 404、`not_owner` 403（仅 todo 当前 owner 可增改删，types:1799）、`schedule_limit` 409（每团队 10 条，llms-full.txt）。前端已有的映射为 apiErrors 中的 `schedule_limit`/`time_past`/`agent_not_in_team`/`not_owner`/`invalid_timezone`。
+
+团队事件（本地扩展，原版列表不订阅）：`schedule{doc}`（建/改/每次触发后，doc 为列表行形状）、`schedule_delete{scheduleId,todoId,v}`。触发产生的 Build/Todo 照常发 `build`/`todo`。
+
+调度（`src/server/schedules.ts`，重建）：
+
+- 下次运行按规则 `tz` 的墙钟计算（Intl，无自带时区库）：每天 09:00 跨夏令时仍是 09:00；不存在的墙钟时间（春季跳时）按跳过的长度后移（纽约 02:30 → 03:30 EDT）；重复的时段（秋季回拨）取较早一次，按小时规则在回拨小时内运行两次。
+- 服务端进程内一个循环，每分钟整点后约 200ms 扫描一次；`index.ts` 启动，`closeStreams` 先停止它并等待进行中的扫描。测试注入时钟、关掉计时器，直接调 `sweepSchedules()`。
+- 每条到期规则每次扫描只认领一次：写 `lastFiredAt`，周期规则重锚到当前时间之后的下一次；错过的周期不补跑（llms-full.txt「Missed cycles never pile up」）。重启后过期规则在下一次扫描触发一次再重锚。是否对长时间过期的规则放弃本次运行，文档未说明，本地选择触发一次。
+- 单次规则保持其 `at`，每次扫描重试，直到运行真正启动后删除自身（types:1797）。
+- 触发 = 用户的开始入口 `startBuilds`（module 1163），`withPlan:false`（「Run now」：不规划、不停在确认，变更停在 Review 等 owner），`triggerSource:'schedule'`，首条消息 `triggerBy:'schedule'`，规则的 agent 写入 todo 的 assignment.build，`machineId` 作为 Build 的 pinnedMachineId。
+- 结果：todo 已关闭或开始时阶段竞争 → `skipped_busy`；规则与 todo 都无可用 Agent → `skipped_no_agent`；自动选择且登记的机器离线/关闭接单 → `skipped_offline`；本机并发已满 → `skipped_quota`（本地没有团队配额，用机器容量替代）；固定机器离线、未绑定仓库、模型未配置、todo 已删等 → `failed`（不跳过，与原版「pinned 规则立即失败」一致）。未登记机器时沿用既有本机执行。
+- 接管：上一 Build 仍在运行或停在 confirm/review 等关口时，新周期新建 Build 并停止旧轮（无 cancelledBy）；旧轮结束不再改动已指向新 Build 的 todo。正在落地或解决合并冲突时不接管，记 `skipped_busy`。
+- 删除项目时级联删除其规则（含孤儿规则，按 `projectId`）；删除 todo 不删规则，列表显示「任务已删除」供移除（原版行为）。
+- 未实现：失败邮件/收件箱通知（`schedule_failed`）、Chief 自动关注定时 todo、云端配额。
 
 ## 6. 设置与用量
 
@@ -296,6 +429,23 @@ Schedule 创建：`POST /api/schedules` 提交 `{todoId,...preset,tz,machineId,a
 - `/api/teams/:id/plan` 返回对象；`limits` 为原版套餐字段集合。原版 free/pro 分支较多，本地版需集中变更，不能仅伪造一个未定义套餐名字。
 - `/api/teams/:id/runtime-usage/tokens?...` 返回 `{runtimes:[],days:[],week:Range,days30:Range,year:Range}`；区间键已对齐模块 1588 的 tabs。Range 读取 `from,to,runs,calls,total,byModel`，其中 `byModel:[]`，total 需有 `inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,costUsd`；返回 null 会一直显示骨架，不算页面成功加载（entry:203133）。
 - `GET /api/user/api-keys`、`GET /api/user/mcp-tools` 均返回裸数组（entry:204734）；前者实体读取 `id,name,prefix,mcpTools,gitScopes`，后者工具读取 `name` 等说明字段。`PATCH /api/user/api-keys/:id` 接受 `{mcpTools?:string[],gitScopes?:string[]}`；同路径 DELETE 吊销。`/api/push` 为通知设置子页依赖。
+
+### 数据备份与恢复（阶段 5，TaskHive 独有，`src/server/backup.ts`、`backupFormat.ts`）
+
+原版数据在它的云端，没有面向用户的备份，因此这里没有原版契约可循；全部为本地设计。入口：设置 → 通用 → 「数据」（原版各设置页不变）。
+
+- `GET /api/local/backup` → `{kdf:{name:'scrypt',N,r,p},cipher:'aes-256-gcm',minPasswordLength:10,extension:'.taskhive-backup',phase:'idle'|'creating'|'restoring'|'pending',pending|null,lastRestore|null,backupsDir,canRelaunch}`。
+- `POST /api/local/backup {password,confirmPassword}` → 201 `{name,size,createdAt,downloadUrl,documents,roots}`；文件名 `TaskHive-YYYY-MM-DD-HHmm.taskhive-backup`（本机时间）。400 `backup_password_required|backup_password_too_short|backup_password_mismatch|backup_password_too_long`，409 `backup_busy`。
+- `GET /api/local/backup/download/:token` → 加密文件（`Content-Disposition: attachment`），经原版下载保存对话框（`downloads.ts`）落盘；10 分钟内可重复下载，之后 404 `backup_expired`；服务关闭即删除。
+- `POST /api/local/backup/restore`：请求体就是备份文件（流式读取，不经 8 MB 的通用 body reader），密码放在 `x-taskhive-backup-password`（UTF-8 的 base64，不进 URL）。200 `{ok:true,restart:'relaunching'|'restart_required',safetyCopyPath,backupCreatedAt,stagedAt,files,bytes}`。400 `backup_wrong_password`；422 `backup_corrupted|backup_not_a_backup_file|backup_unsupported_version|backup_invalid_contents`；413 `backup_too_large`；409 `restore_blocked_active`（有运行/合并/检查点回退/Chief 轮次或排队任务）、`restore_pending_restart`、`backup_busy`。
+- `POST /api/local/backup/restore/cancel` → `{ok:true}`；409 `restore_not_pending`。
+- 恢复已暂存时，其它所有非 GET 请求返回 409 `restore_pending_restart`（暂存中为 `restore_in_progress`）。
+
+文件格式：`"THBACKUP"` + u32 头长 + 明文 JSON 头（format、version 1、appVersion、createdAt、kdf {N,r,p,salt}、cipher {chunkSize,noncePrefix}、keyCheck），之后是记录 `u32 len | 密文 | 16 B tag`。密钥 `scrypt(password, salt, 64, N=2^18, r=8, p=1)`：前 32 字节作 AES-256-GCM 密钥，后 32 字节只用于 keyCheck（HMAC-SHA256 截 16 字节，用来区分密码错误与文件损坏）。明文 = gzip(归档)，按 1 MiB 分块；第 i 块 nonce = noncePrefix(7) | i(u32) | final(u8)，AAD = 头的原始字节。归档 `"THARCH01"`，条目 dir/file（路径、mtime、大小、内容），以 0x00 结束；解包只接受固定根下的相对路径，文件以 0600 独占创建。
+
+内容：`taskhive.sqlite`（运行中用 node:sqlite `backup()` 取得的一致快照）、`secrets.key`、`attachments/`、`pi/sessions/`、`pi/attachments/`、`chief/`、`manifest.json`（各集合文档数、各根文件数）。不含：`worktrees/`、`pi/step-skills/`、`pi/review-*.md`、`tmp/`、SQLite `-wal/-shm`、数据目录之外的日志与界面偏好。
+
+恢复流程：校验密码 → 解密/解压/解包到 `.<data>.restore-staging` → 校验（manifest、密钥 32 字节、`integrity_check`、表结构、各集合计数与 manifest 一致、存在本地用户与团队、每个 `encrypted*` 字段能用暂存密钥解开）→ 改名为 `.<data>.restore-pending`。下次启动在打开存储前：当前数据目录整体改名为 `<backups>/pre-restore-<时间>-<随机>`，pending 改名为数据目录；打开存储后，数据目录位置变化时改写文档里的绝对路径与 pi 会话头的 `cwd`，再为现存任务的 Build 用其分支重建缺失的 worktree（`workspace.ts recreateWorkspace`：只 `git worktree add` 已有分支；同分支的登记目录已不存在时加 `--force` 替换该条登记；分支仍检出在存在的目录则跳过），结果写入 `local-runtime/last-restore`。Electron 下主进程设置 `globalThis.__taskhiveRelaunch`（`app.relaunch()+quit()`）；`npm run server` 返回 `restart_required`。
 
 ## 7. 原版路由完整清单
 

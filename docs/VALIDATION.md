@@ -2,6 +2,99 @@
 
 更新日期：2026-10-31（阶段 4 已接通独立 AI 审核、自动修订、合并冲突解决、本地机器登记与问答卡）。43 个路由均能渲染且无错误边界页。“能渲染”不等于完整复刻；以本文件的当前边界和实际验收范围为准。
 
+
+## 阶段 5：数据备份与恢复（2026-11-01）
+
+TaskHive 独有功能（原版数据在其云端，没有用户可见的备份）。设置 → 通用 → 「数据」：输入两次密码（至少 10 个字符，明确提示忘记密码则无法恢复）创建加密备份，经原版下载保存对话框保存；选择备份文件并输入密码恢复，校验通过后应用自动重启完成。契约、格式与流程见 API-CONTRACTS.md「数据备份与恢复」。
+
+- 加密：仅用 Node 内置模块。scrypt N=2^18、r=8、p=1（256 MiB；本机 node 约 0.4 s、Electron 内约 0.55 s），AES-256-GCM 按 1 MiB 分块流式加密，分块 nonce 含序号与末块标记、明文头作 AAD，截断、重排、追加、改头、改字节都会被发现；密码与派生密钥不写日志、错误、文件或环境变量。
+- 包含：SQLite 一致快照（全部集合：项目、任务、Build 与运行记录、消息、计划和卡片、Agent、记忆、定时、模型服务、密钥、技能、连接、机器登记与机器身份、附件索引、用量）、`secrets.key`、附件、pi 会话及其文档副本、Chief 目录。不含：Git 工作树（按分支重建）、每步临时目录、临时文件、WAL/SHM、日志与界面偏好。
+- 恢复先在暂存目录完成解密与校验，再在下次启动、存储打开前改名替换；替换前的整个数据目录（含 worktrees）保存在 `<userData>/backups/pre-restore-<时间>-<随机>/`，与数据目录同样敏感。有运行、合并、回退或 Chief 轮次时 409；暂存后到重启前的修改一律 409。
+
+验证：`tests/integration/backup.test.mjs`（真实执行器、pi、Git、SQLite；测试用全局开关把 scrypt 降到 N=1024 并断言生产参数为默认、另生成一份生产参数文件核对头部）。往返恢复项目/任务/消息/Agent/记忆/定时/附件字节/会话文件（内容与 mtime）；备份后的修改被撤销；密钥值与模型服务 API Key 解密为原值（同目录与全新数据目录两种）；错误密码、空密码、翻转一字节、中途截断、按记录边界截断、重排、末尾追加、魔数错误、版本 9、改头、非备份文件全部拒绝，且实时数据、暂存/待恢复目录与状态均不变；Chief 运行中 409；暂存后修改 409、可取消；安全副本存在且含原 worktrees；Alpha 的 worktree 从分支重建（含检查点文件，用户仓库 HEAD 与工作区不变），分支被删的 Beta 保持 `workspace_missing`（修订 409）；恢复后的 Chief 轮次续上原会话；全新数据目录中路径与会话头随目录改写（去掉改写后该断言失败，已验证），仍检出在原目录的分支被跳过；临时目录内所有文件与进程输出中不含密码（明文与 base64）。`npm test` 29/29（约 11 秒），两项类型检查、完整构建、43/43 路由、`smoke-task.cjs` 通过。真实界面端到端（临时脚本，临时 userData）：设置页创建备份（短密码被拒）→ 保存对话框落盘 → 备份后新建任务 → 界面选择文件、错误密码提示 → 正确密码 → 应用自动重启 → 重启后备份后的任务消失、Chief 续上会话、设置页显示「上次恢复」与安全副本路径。打包：`npm run package` 后 `packaged-smoke.mjs` 全部 PASS；包内应用用生产参数备份（约 0.6 s）、恢复、自动重启、重建 worktree、恢复后模型服务与会话可用，全部通过。
+
+边界：备份期间如有轮次在写会话，文件按打开时的长度收入；恢复后被打断的轮次按原有逻辑标为 `executor_interrupted`。重建的 worktree 检出分支当前顶端；若分支在备份后被移动，结果记 `branchMoved`，但不重置分支。安全副本里的旧 worktree 只用于找回文件，其 `.git` 指向已被重新登记，不能作为 Git 工作树继续使用。安全副本不会自动清理。恢复到另一台电脑时，绑定仓库路径不存在的 Build 记为 `repository_missing`。上传与解包按顺序进行，无断点续传；超大备份的进度不显示百分比。
+
+## 阶段 5：本机 macOS 打包（2026-11-01）
+
+用 electron-builder 26.17.0（开发依赖；原版 Todos.app 同样由 electron-builder 打包）生成 `release/mac-arm64/TaskHive.app`：`npm run package` 先完整构建，再从 TaskHive 自己的图标生成 `.icns`，打 arm64 目录包。仅供本机个人使用（REPLICATION-PLAN 规则 12）：ad-hoc 签名，不公证、不发布、不接入原版的自动更新；Bundle ID `local.taskhive.desktop`，不使用原版的 `dev.todos.desktop` 与 Todos 图标。
+
+- 运行时只读包内 `out/`（main、preload、server、executor、renderer、next、next-app）与生产依赖；包内没有 `src/`。不用 asar：执行器子进程和 pi 需从真实路径加载 ESM 与 wasm。
+- 生产模式的 Next 目录改为构建生成的 `out/next-app`（与 `src/server/next/next.config.mjs` 同配置，`distDir` 指向 `../next`）。Next 16 会在启动时校验 distDir 是否位于它向上查找锁文件得到的工作区根内；安装后的应用上方没有锁文件，校验失败（`InvalidDistDirError`）。服务端在生产模式下把 `NEXT_PRIVATE_OUTPUT_TRACE_ROOT` 固定为应用目录，与 Next standalone 服务的做法一致。
+- 启动时端口被占用（通常是另一个 TaskHive 正在运行）时，错误提示改为说明原因与处理方法，不再只显示 `EADDRINUSE`。打包版与 `npm start` 共用数据目录与 4317 端口，同一时间只能运行一个。
+
+验证：`codesign --verify --deep --strict` 通过（Signature=adhoc）。把 `.app` 复制到项目外的临时目录、用临时数据目录与独立端口启动，并用本地确定性模型端点验证：API 与前端页面可用、Chief 轮次经包内执行器与 pi 运行、规划进入 confirm、执行写入独立 worktree、合并落到绑定仓库、数据只写入指定目录，全部通过。用户真实数据目录下双击启动，约 1 秒就绪。`npm test` 28/28、43/43 路由复验通过。
+
+边界：`spctl` 评估为 rejected（没有 Developer ID），在本机原位置双击可正常打开；移动后若系统提示无法验证开发者，需在「系统设置 → 隐私与安全性」允许一次。只验证了 macOS 13+ / Apple Silicon，未做 Intel、Windows、Linux 打包，也未做升级与卸载流程。包体约 1.1 GB（主要是 pi 与 Next 的依赖），未做裁剪。
+
+## 阶段 5：文档卡片与版本恢复（2026-11-01）
+
+确认卡、输入卡和检查点回退按原版契约接通（契约与重建项见 API-CONTRACTS.md「确认卡与输入卡（阶段 5）」「检查点回退（阶段 5）」）。确认卡与输入卡复用问答卡的传输：服务端远程工具提出卡片并结束本轮，用户在卡片上决定，服务端执行并只记录一次，客户端把本地化结果作为下一条 Chief step 发出，对话继续。Chief 可以提议删除任务/Agent/密钥、新增或更换密钥值、修改团队名与章程；密钥值只经卡片进入加密存储。Build 可以从某一轮的开头消息或 plan/changes 的历史版本回退：对话、Build 自己的 worktree/分支和 pi 会话一起回到该检查点。
+
+验证：`tests/integration/documents.test.mjs`（真实 pi、执行器 IPC、Git、SQLite，只有模型回复是脚本）。确认卡：提议不删除；非法 decision 400；两个并发确认一个 200 一个 409 `card_decided`，任务只删一次；取消保留任务；再次决定 409；之后有用户消息的卡 409 `card_expired`；轮次进行中 409 `run_active`；Chief 不能提议删除自己运行的 Agent；结果作为下一步发出后模型在新一轮读到。输入卡：模型传 value 被拒且不生成卡片；create 无值、超 64 KiB 400 且卡片保持未决；保存后解密等于输入值；update 留空保留原值、填写则更换；delete_secrets 卡删除；update_team 写团队名和 Chief 章程；取消不写；重启后未决卡仍可提交。明文值在数据目录所有文件（SQLite、WAL、pi 会话、密钥文件）、team SSE、全部模型请求、消息与文档中均不出现（并断言 SSE 确实捕获到了卡片事件）。回退：运行中 409；任务消息/未知 id 400；版本与消息不一致 409；Chief 主题 501；回到实现修订之前：worktree 文件与 HEAD 回到 changes v1、v2 文档删除、阶段 review、historyEpoch 1；下一轮发给模型的历史不含被删消息但保留原实现轮；按 plan v1 的 `restoreMessageId` 回退：阶段 confirm、changes 与 diffHash 清空、README 复原、计划会话只保留第一轮、再次确认后实现会话从空开始；用户仓库 HEAD/状态/分支、另一个 Build 的 HEAD 与文件不变；重启后历史与 epoch 保持，被打断的回退（脏 worktree + pendingRestore）在启动时完成；无效 checkpoint 两次 409 `restore_pending`、第三次放弃并写 `restore_failed`、新轮照常进行；完成后 409 `restore_task_completed`。`npm test` 28/28（约 10.5 秒）；根与 renderer 类型检查、完整构建、43/43 路由通过。`smoke-task.cjs` 新增界面验收：在 Chief 主题点确认卡「删除」后任务 404、显示「已删除。」与下一轮回复；在密钥卡输入值并保存，密钥出现、页面与会话中不含该值；在 Build 对话点回答气泡的恢复图标并确认，计划被撤回、问题卡重新打开、回答文字回到输入框。三次运行中两次通过，一次在既有的机器「接受新任务」开关步骤超时（本阶段未改动该页面，重跑通过）。
+
+重建/偏差：卡片提出端（工具描述、条目形状、Chief 自身 Agent 护栏）、`restoreMessageId` 的算法、`pendingRestore.sessions` 每轨一个叶子、错误码 `card_decided`/`card_expired`/`restore_pending`/`invalid_restore_point` 为重建。原版延迟到下一轮在任意机器执行物理回退；本地立即在本机执行，失败才延后到下一轮入口，3 次后放弃。原版卡片为可折叠卡；本地是带边框的卡片，状态行与按钮相同，未拷贝 bundle 代码。
+
+未实现：其余确认/输入动作（技能、连接、模型服务、主题删除；MCP/服务商/外部项目/GitHub/应用连接/反馈卡）、Build 对话内的输入卡、Chief 主题回退与 Chief 代为回退、管理员限定（单用户）。
+
+## 阶段 5：本地 Git 导入与仓库浏览（2026-11-01）
+
+新建项目第二步按原版 NewProjectForm（entry 模块 1145/1150）提供文件来源：「导入本地文件夹」（桌面端，经 bridge `localImport.pick` → `inspectFolder`）或「暂不关联仓库」。原版把文件夹推送到 Todos 托管仓库；本地没有托管 Git，改为原地关联：先 `POST /api/projects {provider:'platform',teamId,name}`，再 `POST /api/projects/:id/repository {localPath}`，不 init、不提交、不加 remote、不推送，页面逐条说明。非 Git 文件夹、无提交、未提交改动、detached HEAD 在创建前拦下并说明如何处理；关联失败时保留原版「项目已创建，但尚未关联」+ 重试/直接打开。项目文件页（1486/1487）、文件页（1430）、diff-preview 的仓库文件（1414）和设置页仓库/目标分支行（1514）显示真实 Git 数据。
+
+验证：`tests/integration/repository.test.mjs`（真实临时仓库，无模型）覆盖：导入校验 `not_a_git_repository`/`repository_no_commits`（409）、子目录、相对路径、不存在路径；绑定后仓库无 remote、HEAD 不变、未提交修改仍在；branches（branchTodos、branchTimes、staleRef）、tree（叶子、大小、符号链接 mode、按分支/SHA、非法 ref 包括 `--output=`、`main:README.md`、`HEAD~1` 均 404）、commits（30 条一页、nextCursor 续页）；file 读已提交内容而非工作区，仓库内符号链接按提交解析，`..` 与控制字符 400，指向仓库外（绝对路径、`up -> ..`）403 `symlink_outside_repository`，目录 404，二进制 422，超 1 MB 413；preview-token + raw 原字节与类型、HTML 的 sandbox CSP、编码 `..%2F` 400、伪造/他项目/他团队/换绑后/过期 token 均 404；download 附件头；PATCH defaultBranch 只接受真实分支。`npm test` 27/27；两项类型检查、完整构建、43/43 路由、`smoke-task.cjs` 通过。另用临时 Electron 脚本验证 18 项：文件树、代码、Markdown/CSV/SVG 预览、历史、分支菜单、feature 分支、/file、diff-preview、设置、未关联状态，以及桩掉系统对话框后真实「选择文件夹 → 创建项目」得到 `provider:'local'` 的项目、脏文件夹禁用创建；无控制台错误。截图：`docs/screenshots/stage5-repository-{files-code,files-md,files-history,settings,new-project-picked}.png`。
+
+修复：Next 的 catch-all 路由名为 `[...path]` 时会从 query 中删掉 `path`，`/file?path=`、`/download?path=`、已有的 `/api/documents/:id/diff/file?path=` 在应用内都拿不到参数（集成测试直连 handleApi 未暴露）。路由文件改名为 `pages/api/[...taskhiveRoute].ts`。
+
+重建/偏差：raw token、preview-token 形状（`{token,expiresAt}`）、错误码、1 MB 文本上限（取原版全文件展开上限）、20000 条 tree 截断、30 条提交分页为重建值；token 存内存，15 分钟有效，重启失效。本地构建分支 `taskhive/<buildId>` 充当原版 `tds/conv-<id>`。未做：上传/Add files、分支同步、HTML 单文件打包下载（501）、语法高亮、Markdown 内相对链接/图片、xlsx/docx 预览（提供下载）、rail 拖拽调宽、「为什么托管」对比弹窗。通过输入路径绑定（设置页）仍允许脏仓库或 detached HEAD，与之前一致。项目主页横幅仍显示「未连接仓库」且没有文件入口（`app/project/[id]/index.tsx` 不在本区域，入口暂放设置页「浏览文件」）。
+
+## 阶段 5：附件（2026-11-01）
+
+Chief 消息、Build 对话（修订与 steer）和 todo spec（详情页编辑、新建任务弹窗）可以附加图片和文件，按原版契约（API-CONTRACTS.md「附件（阶段 5）」）。前端：回形针选择文件、粘贴、拖放，超过 10,000 字符的粘贴转为 `pasted-text.md`；图片按原版参数压缩（长边 1568、JPEG 0.75、300 KB 以内原样）；每条消息最多 5 个；上传中显示转圈的 56px 缩略图，上传未完成不能发送或保存；错误用原版 `chat.attachment_*` 提示。消息中用户气泡显示去掉标记的文字和附件条，Markdown 中的标记显示为内联附件链接；spec 按原版 splitAttachmentSegments 在原位置显示整宽图片或文档行，任务勾选序号跨段连续。图片打开深色看图层（保存、加载失败重试），其他文件打开查看器：Markdown、文本源码、PDF 框内预览，Office 显示原版「无法预览，请下载」并可下载。Agent 模型不支持图片时，输入框上方显示原版 `chat.model_no_image` 提示和两个入口。
+
+验证：`tests/integration/attachments.test.mjs`（真实 pi、执行器 IPC、Git、SQLite，只有模型回复是脚本）覆盖：PNG 与以 octet-stream 上报的 .md 上传成功；.exe、伪造 PNG、非 UTF-8 文本 415；5 MB 以上图片 413 并带 `maxBytes`，6 MB 文档成功、21 MB 413；grant 形状与超限；非成员团队的上传和预览 404，`..` key 400；预览元数据、原始字节、下载头、文本的 sandbox CSP、跨 key 和伪造 token 403。支持图片的模型收到一个 `image_url` data URL（他队 key 的图片被丢弃并在清单中标为不可用），Chief 用 `attachment` 工具读到 md 正文；持久化消息保留原标记、不含清单；纯文本模型收到 pi 的占位文字、没有 base64。Build 轮中 Agent 用 pi `read` 从清单路径读到文档，副本在 worktree 外，提交里没有附件。删除主题后只被它引用的 key 消失，仍被其他主题引用的保留；reset + 删除 todo 后其 Build 的副本目录删除；未引用上传在 25 小时后被清扫，被引用的不会。`npm test` 27/27（约 12 秒，含其他区域并行改动）；根与 renderer 类型检查、完整构建、`smoke-task.cjs`、43/43 路由检查通过。另用临时 Electron 脚本经真实界面验证 14 项：粘贴图片出现缩略图、纯文本模型提示、发送后气泡显示文字与图片、存储正文带标记、模型收到占位、看图层可保存、spec 图片条与文档行、两侧任务框、文档查看器渲染 Markdown；无控制台错误。截图：`docs/screenshots/stage5-attachments-{composer,chat,viewer,spec,doc}.png`。
+
+重建/偏差：原版编辑器把标记折叠成内联 chip；本地输入框是普通 TextInput，消息输入框把附件放在文字旁、发送时拼接（发出的正文形状相同），spec 编辑器里标记仍以原文显示，上方缩略图可删除。原版对象存储、上传 Worker 与签名 URL 改为本地目录和本进程 HMAC 读授权；grant 返回空 key，由 legacy 路由铸造。预览 `mode` 取值、错误码 `attachment_too_large`/`attachment_unsupported`、`Attachments:` 清单措辞和 `attachment` 工具的返回内容为按文档重建：原版工具返回下载 URL，本地直接返回内容或本地副本路径。
+
+未实现：图片标注（画笔/箭头/裁剪）、Word/Excel/PowerPoint 渲染与 PDF 文本提取、CSV 表格视图、Markdown 大纲与查看器最大化、文档 chip 的桌面悬浮卡、存储用量统计（plan 仍报 0）、团队附件索引页。
+
+## 阶段 5：记忆（2026-11-01）
+
+Agent 记忆按原版契约接通（契约、存储与重建项见 API-CONTRACTS.md「Agent 记忆（阶段 5）」）。`save_memory`/`delete_memory`/`memories` 是服务端远程工具，与 Chief 工具同一 IPC 传输；规划、执行、修订、合并冲突轮和 Chief 轮都带这三个工具，并在追加系统提示中注入 `<memory>` 块（构建轮为本项目 + 团队级条目，Chief 为全部条目，超出 10,000 字符预算后降为仅标题行）。独立 AI 审核轮只注入、不给工具，保持只读工具集。上限与校验按原版常量：100 条、标题 80、内容 1200、每次 1–20 个 id。拒绝凭据形态，满 80% 附用量提示，并附重写频繁、状态快照、近似重复、IP/密钥路径四类提示。过期条目不列出、不注入，下次写入时清除。每轮的 `memoryOps` 汇总成一条 `memory_changed` 通知，Build 与 Chief 对话都显示，点击打开该 Agent 的记忆标签。Agent 页记忆标签和 Chief 设置记忆页实现了原版 AgentMemories 的列表、搜索、排序、范围标签、来源任务、版本切换、版本对比和编辑/删除；统计条与团队页卡片计数读真实的 memory-counts。
+
+验证：`tests/integration/memory.test.mjs` 用本机确定性模型发出记忆工具调用，覆盖以下内容：保存后持久化并记录团队、Agent、来源；同一轮先建后删的条目在通知中抵消；凭据、超长标题、他队项目被拒；同一 Agent 下一轮的系统提示含两条记忆；以 Beta 运行的 Chief 读不到也删不了、改不了 Alpha 的条目，自己的保存产生通知；他队的计数与读取不可见；用户编辑生成新版本，旧版本可经 `?ref` 读回；`memory_credential`/`invalid_memory_title`/404/405；删除后计数下降；100 条时拒绝新建；仅标题行降级；整理提示只出现一次；过期条目不注入，并在保存时清除。根与 renderer 类型检查中本区域无错误；`npm test` 27/27（约 12 秒，与其他区域并行改动一起跑）。完整构建、`smoke-task.cjs` 与 43/43 路由检查通过；在 Electron 中实看了记忆标签、版本菜单、版本对比、编辑弹窗和团队页计数。
+
+重建/偏差：原版把条目存为 `_agents` git 仓库中的文件、每次写入为一个 commit；本地改为存储行加版本行（随机 sha，每条最多 50 个版本），删除时连同版本一起删除。工具描述、`<memory>` 排版、结果措辞和提示阈值的细节为按文档重建。原版 Chief 的每小时整理唤醒改为在 Chief 的下一轮提示中附带。
+
+未实现：历史分页、commit 中的会话引用、Claude Code 运行时的 MEMORY.md 说明（本地无外部运行时）、MCP/外部运行时的记忆工具。
+
+## 阶段 5：定时（2026-11-01）
+
+定时规则按原版契约接通（契约与重建项见 API-CONTRACTS.md「定时（阶段 5）」）：`/api/schedules` 的增改删与原版错误码，四种周期按 owner 时区墙钟计算下次运行，服务端进程内每分钟扫描，经原版开始入口以 `triggerSource:'schedule'` 直接构建、停在 Review 等 owner。上一 Build 未完成时接管（停止旧轮、新建 Build），todo 已关闭记 `skipped_busy`，无 Agent、机器离线、本机满载分别记对应结果，固定机器离线记 `failed`。单次规则启动后自删。错过的周期不补跑，重启后过期规则只触发一次再重锚。Chief 新增原版 MCP 名称的 `schedules`/`schedule_todo`/`unschedule_todo`，与路由共用同一组函数；提示中加入用户时区与当前时间。定时页、编辑弹窗和结果圆点接真实数据，收到 `schedule`/`schedule_delete`（本地事件）时刷新；原版任务页没有定时入口，本地也不加。移除了 501 `schedule_runner_not_connected` 及其本地文案。
+
+验证：`tests/integration/schedules.test.mjs` 注入时钟、不用真实计时器，覆盖校验错误（含 not_owner、schedule_limit、time_past、agent_not_in_team）、建/改/删与事件、纽约春季跳时与秋季回拨、触发产生 schedule Build 并停在 review、接管、关闭后 skipped_busy、单次重试与自删、机器离线的 skipped_offline 与固定机器 failed、重启后只触发一次，以及 Chief 三个工具（含编辑、过去时间、非 owner）。根与 renderer 类型检查、完整构建通过；`npm test` 23/23（约 9 秒）；`smoke-task.cjs` 与 43/43 路由检查通过；Electron 中实看定时页：四条规则的结果圆点（绿/琥珀/灰/空心）、跨时区下次时间与编辑弹窗正确。模型均为本机确定性端点。
+
+未实现：定时失败的邮件与收件箱通知、Chief 定时后自动关注并回报、云端配额（本地以机器并发上限代替 `skipped_quota`）。
+
+用户已确认（2026-11-01）三项重建决定：重启后过期的规则触发一次再按当前时间重锚、不堆积补跑；`skipped_quota` 以机器并发上限判断；Chief `schedule_todo` 带 `scheduleId` 时编辑已有规则。
+
+## 阶段 5：技能、连接与密钥注入（2026-11-01）
+
+执行步骤现在带上 Agent 的授权，方式按原版 machine 的 runStep（machine-dist.js ~25120–25188），契约见 API-CONTRACTS.md「技能、连接与密钥注入」：
+
+- 技能：Agent 的默认技能按步骤写入只读目录，经 pi 资源加载器出现在系统提示的技能列表（名称、说明、位置）；模型按位置读取 SKILL.md 与同目录文件。仓库内 `.pi/skills`、`.agents/skills` 同时加载，同名时团队技能优先。步骤结束删除目录。
+- 连接（MCP）：用 pi 1.0.0 自带的 `@earendil-works/pi-mcp` 客户端连接 stdio/HTTP 服务器，工具以 `mcp__<slug>__<tool>` 直接暴露给模型；连接失败只少这组工具，不使步骤失败；步骤结束、停止、关闭时断开并结束 stdio 进程。
+- 密钥：只给有 bash 的轮次（执行、修改、合并冲突），只进入 bash 子进程环境；提示里只列名称和说明。团队级 + 本项目级，同名项目级优先；`'*'` 或按 id 授权。
+- 前端：密钥页说明改为实际行为；Agent 详情页说明可选工具（远程 shell、合并分支等）在本地只保存开关、不注入。
+
+验证：新增 `tests/integration/capabilities.test.mjs`（真实 pi、执行器 IPC、Git、SQLite 和真实 stdio MCP 进程 `tests/integration/mcp-fixture.mjs`，只有模型回复是脚本）：
+- 被授权技能的说明与位置进入系统提示，模型读到 SKILL.md 正文；未授权和其他团队的技能（强行写入授权也一样）不出现；仓库技能加载且同名被团队技能覆盖；无授权的 Agent 看到仓库版本。
+- 被授权的 stdio 连接接通，模型调用 `mcp__fixture__echo` 得到结果；服务器拿到连接自身的 env，看不到执行器环境和密钥；未授权、其他团队、启动失败的连接没有工具且步骤成功；每轮结束后服务器进程已退出（Chief 轮重新启动后同样退出）。
+- bash 看到 TEAM_TOKEN 和项目级覆盖后的 SHARED_URL，其他项目、其他团队的密钥未设置；按 id 只授权团队级 SHARED_URL 的 Agent 拿到团队值、没有 TEAM_TOKEN；Chief 轮带连接、不带密钥。探测命令只打印哈希，因此可以断言：模型请求、持久化消息和数据目录下的全部文件（SQLite、pi 会话、技能目录）中都没有任何密钥或连接凭据明文；步骤技能目录不残留。
+
+结果：根与 renderer 类型检查、完整构建通过；`npm test` 24/24（含并行开发的定时任务测试），约 9 秒；`tests/e2e/smoke-task.cjs` 通过（它会按设计重写 docs/screenshots 下 5 张 phase4 截图）；`tests/e2e/smoke-routes.cjs` 43/43 通过（默认端口 4391 被其他 Electron 进程占用，用 `TASKHIVE_PORT=4397` 运行）。未调用真实厂商，未连接外部 MCP 服务器。
+
+边界：HTTP 传输未有本地测试服务器覆盖（与 stdio 共用同一连接与工具代码，传输为 pi-mcp 的 StreamableHttpTransport）。Chief 没有 read 工具，按 pi 规则不显示技能列表；技能字段照常下发。不做输出脱敏（原版同样不做）。未实现：一键 OAuth 连接、按对话提及技能、`skills` 工具、可选工具授权（remote_shell 等）的实际工具。
+
 ## 阶段 4：执行中途插话与测试套件修复（2026-11-01）
 
 插话（steer）按原版 `/api/conversations/:id/steer`（entry 模块 1461）实现：运行中的消息进入队列，经执行器在当前工具调用结束后送入同一轮 pi 会话，按创建顺序送达；未送达可撤回，已送达撤回返回 410；带 `interrupt:true` 只中断正在运行的 bash 命令，不中止本轮；每个对话最多 20 条待送达；本轮结束或被停止时，未送达的消息标记为 `held`（原因 `turn_ended`/`run_cancelled`）并保留在托盘，不会丢失。
@@ -216,7 +309,7 @@ Chief 现在可以通过服务端工具读写本团队的工作区，机制按�
 
 ## 当前边界
 
-- Chief 会话和单个 Todo 的规划/确认/执行/人工审阅已接通真实 pi，本机 Git worktree 与 Diff 已接通。Chief 团队工具已接通核心集合（读取、建/改 todo、运行、确认、停止、生命周期，见上）。托管推送、MCP、定时触发等仍未接通，相关请求明确返回 501，不伪造成功。
+- Chief 会话和单个 Todo 的规划/确认/执行/人工审阅已接通真实 pi，本机 Git worktree 与 Diff 已接通。Chief 团队工具已接通核心集合（读取、建/改 todo、运行、确认、停止、生命周期，见上）。定时触发已接通（见「阶段 5：定时」）。Agent 的默认技能、MCP 连接与密钥已注入执行步骤（见「阶段 5：技能、连接与密钥注入」）。托管推送、一键 OAuth 连接、可选工具授权的实际工具等仍未接通，相关请求明确返回 501，不伪造成功。
 - 计划/变更文档、Diff 和快照使用真实运行产物；完整仓库树/单文件浏览、问答卡、附件仍未实现。
 - SQLite 是本地实现选择，不代表原版数据库技术。
 - 尚未验证正式安装包、asar 中 Next 运行、macOS/Windows/Linux 安装包与升级/卸载行为。

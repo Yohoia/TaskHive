@@ -1,12 +1,15 @@
 // Project settings (original route 1513 with ProjectInfoSettings 1514 and ProjectTagsManager 1516):
 // "Settings" with Info / Tags tabs. Info edits name and description inline (pencil → field →
-// cancel/save), shows the repository state, the copyable ID and when it was added, and an admin's
-// danger zone. The repo tab and icon upload need hosted repos / uploads and are left out.
+// cancel/save), shows the repository (the linked local repository with a badge, the original's
+// "Connect repository" when none — locally the folder/path binding) and the base branch picker
+// fed by /branches (module 1514 rows `project.repo` / `project.branch`), the copyable ID and when
+// it was added, and an admin's danger zone. The hosted repo tab (credentials, sync) is left out.
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, Text, TextInput, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { PageShell } from '../../../components/PageShell';
-import { Button, ConfirmDialog, LoadingRow, Tabs, useTabParam } from '../../../components/ui';
+import { Button, ConfirmDialog, LoadingRow, Modal, Select, Tabs, useTabParam } from '../../../components/ui';
+import type { ProjectBranchesResponse } from '../../../lib/repository';
 import { Icon } from '../../../components/icons';
 import { ProjectAvatar } from '../../../components/ProjectAvatar';
 import { CenteredState } from '../../../components/project/CenteredState';
@@ -134,6 +137,73 @@ function InfoRow({ label, divided = true, children }: { label: string; divided?:
   );
 }
 
+// Repo + base branch rows. Unlinked: the binding form in place (desktop folder picker or a typed
+// absolute path). Linked: the repository path with a local badge, "Browse files", an admin's
+// "Change repository", and the base branch chosen from the repository's real branches.
+function RepositoryRows({ project, isAdmin, saving, onUpdated, onSave }: {
+  project: Project; isAdmin: boolean; saving: boolean; onUpdated: (project: Project) => void; onSave: (patch: Record<string, unknown>) => void;
+}) {
+  const { t } = useT();
+  const router = useRouter();
+  const [changing, setChanging] = useState(false);
+  const [branches, setBranches] = useState<ProjectBranchesResponse | null>(null);
+  useEffect(() => {
+    if (!project.localPath) return;
+    let gone = false;
+    setBranches(null);
+    api<ProjectBranchesResponse>(`/api/projects/${encodeURIComponent(project.id)}/branches`).then(value => { if (!gone) setBranches(value); }).catch(() => {});
+    return () => { gone = true; };
+  }, [project.id, project.localPath]);
+  if (!project.localPath) {
+    return (
+      <InfoRow label={t('project.repo')}>
+        <View className="min-w-0 flex-1 items-end gap-1.5">
+          <Text className="text-xs text-content-dim">{t('project.not_connected')}</Text>
+          {isAdmin ? <RepositoryBinding project={project} onUpdated={onUpdated} editable /> : <Text className="text-[10px] text-content-dim">{t('project.connect_banner_admin_only')}</Text>}
+        </View>
+      </InfoRow>
+    );
+  }
+  const names = branches?.branches ?? [project.defaultBranch ?? ''];
+  const missing = branches !== null && !!project.defaultBranch && !branches.branches.includes(project.defaultBranch);
+  return (
+    <>
+      <InfoRow label={t('project.repo')}>
+        <View className="min-w-0 shrink items-end gap-1.5">
+          <View className="flex min-w-0 shrink flex-row items-center gap-1.5">
+            <Text selectable className="shrink font-mono text-xs text-content" numberOfLines={1} ellipsizeMode="head">{project.localPath}</Text>
+            <View className="rounded-full bg-surface-tertiary px-1.5 py-px"><Text className="text-[10px] text-content-dim">{t('repo_local_badge')}</Text></View>
+          </View>
+          <View className="flex flex-row gap-2">
+            <Button small onPress={() => router.push(`/project/${project.id}/files`)}>{t('document.diff_too_large_browse')}</Button>
+            {isAdmin ? <Button small onPress={() => setChanging(true)}>{t('repository_change')}</Button> : null}
+          </View>
+        </View>
+      </InfoRow>
+      <InfoRow label={t('project.branch')}>
+        {isAdmin ? (
+          <View className="min-w-0 flex-1 items-end gap-1" style={{ maxWidth: 260 }}>
+            <View className="w-full">
+              <Select
+                value={project.defaultBranch ?? ''}
+                disabled={saving}
+                options={names.filter(Boolean).map(name => ({ value: name, label: name, hint: name === branches?.defaultBranch ? t('project.branch_default_tag') : undefined }))}
+                onChange={value => { if (value && value !== project.defaultBranch) onSave({ defaultBranch: value }); }}
+              />
+            </View>
+            {missing ? <Text className="text-[10px] text-amber-500">{t('project.branch_missing')}</Text> : null}
+          </View>
+        ) : <Text className="text-sm font-medium text-content">{project.defaultBranch}</Text>}
+      </InfoRow>
+      {changing ? (
+        <Modal title={t('repository_change')} onClose={() => setChanging(false)}>
+          <RepositoryBinding project={project} onUpdated={updated => { setChanging(false); onUpdated(updated); }} editable />
+        </Modal>
+      ) : null}
+    </>
+  );
+}
+
 function PencilButton({ label, onPress }: { label: string; onPress: () => void }) {
   return (
     <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} className="h-7 w-7 items-center justify-center rounded-md text-content-secondary hover:bg-surface-hover">
@@ -203,9 +273,7 @@ function ProjectInfo({ project, isAdmin, onUpdated }: { project: Project; isAdmi
           </View>
         )}
       </InfoRow>
-      <InfoRow label={t('project.repo')}>
-        <View className="min-w-0 flex-1"><RepositoryBinding project={project} onUpdated={onUpdated} editable={isAdmin} /></View>
-      </InfoRow>
+      <RepositoryRows project={project} isAdmin={isAdmin} saving={saving} onUpdated={onUpdated} onSave={patch => void save(patch)} />
       <InfoRow label={t('project.description')}>
         {field === 'description' ? (
           <View className="flex-1 gap-2">

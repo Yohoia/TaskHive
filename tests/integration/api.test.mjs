@@ -119,7 +119,7 @@ test('local API preserves original contracts, persists CRUD and rejects unavaila
       assert.equal((await request('/api/projects', 'POST', { teamId: 'team-local', name: 'X' }, { headers: { origin: 'https://untrusted.example' } })).status, 403);
       assert.equal((await request(`/api/projects/${project.id}/builds`, 'POST', {})).data.error, 'invalid_todoIds');
       assert.equal((await request(`/api/projects/${project.id}/builds`, 'POST', { todoIds: [todo.id] })).data.error, 'repository_not_bound');
-      assert.equal((await request('/api/schedules', 'POST', { todoId: todo.id })).status, 501);
+      assert.equal((await request('/api/schedules', 'POST', { todoId: todo.id })).data.error, 'invalid_kind');
       assert.equal((await request('/api/teams/team-local/billing/checkout', 'POST')).status, 410);
       assert.equal((await request('/api/unknown')).status, 501);
     });

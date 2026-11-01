@@ -5,7 +5,7 @@
 // Saving closes the form at once and reports through toasts, as the original does. The
 // "Save and start" step needs the executor and is not offered. N (⌘N in the desktop shell)
 // opens it with the project the current page shows.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Modal as RNModal, Pressable, ScrollView, Text, TextInput, View, useWindowDimensions } from 'react-native';
 import { usePathname } from 'expo-router';
 import { api } from '../lib/api';
@@ -21,6 +21,9 @@ import { Button, ConfirmDialog } from './ui';
 import { Icon } from './icons';
 import { anchorBelow, openActionMenu } from './ContextMenu';
 import { ProjectAvatar } from './ProjectAvatar';
+import { teamsStore } from '../lib/stores';
+import { useSpecAttachments } from '../lib/attachments';
+import { AttachButton, ComposerAttachments } from './attachments/Attachments';
 
 interface Draft { projectId: string | null; title: string; spec: string; tagIds: string[] }
 
@@ -70,6 +73,10 @@ function NewTodoForm({ presetProjectId }: { presetProjectId: string | null }) {
   const [tags, setTags] = useState<Tag[]>([]);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [startProject] = useState(projectId);
+  // Spec attachments land as markers in the spec (paperclip, paste, drop); Save waits for uploads.
+  const specInput = useRef<TextInput>(null);
+  const { teamId } = useStore(teamsStore);
+  const specFiles = useSpecAttachments(projects.find(row => row.id === projectId)?.teamId ?? teamId, spec, setSpec, specInput);
 
   // A single project is picked for the user once the list arrives.
   useEffect(() => {
@@ -84,7 +91,7 @@ function NewTodoForm({ presetProjectId }: { presetProjectId: string | null }) {
   }, [projectId]);
 
   const dirty = !!(title || spec || tagIds.length || projectId !== startProject);
-  const ready = !!projectId && !!title.trim();
+  const ready = !!projectId && !!title.trim() && !specFiles.pending;
   const requestClose = () => (dirty ? setConfirmDiscard(true) : closeNewTodo());
   const save = () => {
     if (!projectId || !ready) return;
@@ -152,7 +159,9 @@ function NewTodoForm({ presetProjectId }: { presetProjectId: string | null }) {
                 />
                 <View className="border-t border-line" />
               </View>
+              <ComposerAttachments markers={specFiles.markers} onRemove={specFiles.remove} />
               <TextInput
+                ref={specInput}
                 multiline
                 value={spec}
                 onChangeText={setSpec}
@@ -163,6 +172,7 @@ function NewTodoForm({ presetProjectId }: { presetProjectId: string | null }) {
               />
             </ScrollView>
             <View className="flex-row items-center gap-2 border-t border-line px-3 py-2">
+              <AttachButton onPress={specFiles.pick} />
               {projectId ? (
                 <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-1">
                   {tags.length > 0 ? <Text className="mr-1 text-xs text-content-tertiary">{t('todo_modal.tags_label')}</Text> : null}

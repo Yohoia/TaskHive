@@ -1,4 +1,5 @@
-// Local adaptation of executor/src/lib/workspace.ts's conversation-worktree contract.
+// Local adaptation of executor/src/lib/workspace.ts's conversation-worktree contract. Read-only
+// repository browsing (branches/tree/commits/file/raw) lives in repository.ts.
 // The recovered implementation requires cloud clones/auth/fetch; local projects instead bind
 // an existing repository and branch from its committed HEAD, without resetting the user's tree.
 // Per-turn checkpoints (commitCheckpoint ~:274), the diff the change review reads (DiffResponse,
@@ -43,9 +44,14 @@ export async function inspectRepository(path: unknown) {
   if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0')) throw new RunError(400, 'invalid_repository_path');
   let localPath: string;
   try { localPath = await realpath(path); } catch { throw new RunError(400, 'repository_not_found'); }
-  const top = (await git(localPath, ['rev-parse', '--show-toplevel'])).trim();
-  if (await realpath(top) !== localPath) throw new RunError(400, 'repository_root_required');
-  const head = (await git(localPath, ['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
+  // The import screen's checks (local_import.* in web entry module 1150), as codes: a folder that
+  // is no repository, not its top level, or a repository without a commit to branch from.
+  const top = await run(localPath, ['rev-parse', '--show-toplevel']);
+  if (top.code !== 0) throw new RunError(409, 'not_a_git_repository');
+  if (await realpath(top.stdout.trim()) !== localPath) throw new RunError(400, 'repository_root_required');
+  const commit = await run(localPath, ['rev-parse', '--verify', '-q', 'HEAD^{commit}']);
+  if (commit.code !== 0) throw new RunError(409, 'repository_no_commits');
+  const head = commit.stdout.trim();
   const defaultBranch = (await git(localPath, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
   return { localPath, defaultBranch, head };
 }
@@ -63,6 +69,38 @@ export async function createWorkspace(dataDir: string, buildId: string, localPat
   const branch = `taskhive/${buildId}`;
   await git(repo.localPath, ['worktree', 'add', '-q', '-b', branch, worktreePath, baseSha]);
   return { worktreePath, branch, baseSha, headSha: baseSha, repositoryPath: repo.localPath, defaultBranch };
+}
+
+// TaskHive-only (backup restore, backup.ts): a backup carries no worktrees, so a restored Build gets
+// its worktree back by checking out its own existing branch `taskhive/<buildId>` at the same place
+// createWorkspace uses. Nothing else in the repository moves: no new branch, no reset, no prune.
+// The only registration replaced is a stale one for this branch whose directory is gone (`git
+// worktree add --force`); a branch checked out in a directory that still exists is left alone.
+export type RecreateOutcome = 'recreated' | 'repository_missing' | 'branch_missing' | 'branch_checked_out' | 'failed';
+export async function recreateWorkspace(dataDir: string, build: { id: string; branch?: string; repositoryPath?: string }): Promise<{ outcome: RecreateOutcome; worktreePath?: string; tip?: string }> {
+  const branch = build.branch;
+  if (!branch || !/^taskhive\/[\w-]+$/.test(branch)) return { outcome: 'branch_missing' };
+  let repository: string;
+  try { repository = (await inspectRepository(build.repositoryPath)).localPath; } catch { return { outcome: 'repository_missing' }; }
+  const tip = await run(repository, ['rev-parse', '--verify', '-q', `refs/heads/${branch}^{commit}`]);
+  if (tip.code !== 0) return { outcome: 'branch_missing' };
+  const root = join(dataDir, 'worktrees');
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const worktreePath = join(await realpath(root), build.id);
+  if (existsSync(worktreePath)) return { outcome: 'failed' };
+  const listed = await run(repository, ['worktree', 'list', '--porcelain', '-z']);
+  if (listed.code !== 0) return { outcome: 'failed' };
+  // `-z` records: fields separated by NUL, records by an empty field.
+  let stale = false;
+  for (const record of listed.stdout.split('\0\0')) {
+    const fields = record.split('\0');
+    const path = fields.find(f => f.startsWith('worktree '))?.slice(9);
+    if (!path || !fields.includes(`branch refs/heads/${branch}`)) continue;
+    if (existsSync(path)) return { outcome: 'branch_checked_out' };
+    stale = true;
+  }
+  const added = await run(repository, ['worktree', 'add', '-q', ...(stale ? ['--force'] : []), worktreePath, branch]);
+  return added.code === 0 ? { outcome: 'recreated', worktreePath, tip: tip.stdout.trim() } : { outcome: 'failed' };
 }
 
 // Independent reviews and conflict resolution use private detached checkouts. Persistent Build

@@ -33,7 +33,12 @@ export function QuestionCard({ id, conversationId, turnBusy }: { id: string; con
   useEffect(() => {
     alive.current = true; void load();
     const timer = setInterval(() => { if (!terminal.current) void load(); }, 2500);
-    const unsubscribe = subscribeTeamEvents(event => { if (!terminal.current && ['document', 'todo', 'build', 'reconnect'].includes(event.type)) void load(); });
+    const unsubscribe = subscribeTeamEvents(event => {
+      // A rewind past the answering turn clears the answer (restore.ts): the card reopens.
+      const doc = event.type === 'document' ? event.doc as { id?: string; answeredAt?: number; closedAt?: number } | undefined : undefined;
+      if (terminal.current && doc?.id === id && doc.answeredAt == null && doc.closedAt == null) { terminal.current = false; setAnswers([]); setDoc(null); }
+      if (!terminal.current && ['document', 'todo', 'build', 'reconnect'].includes(event.type)) void load();
+    });
     return () => { alive.current = false; clearInterval(timer); unsubscribe(); };
   }, [load]);
   const payload = doc && parseQuestionPayload(doc.content);

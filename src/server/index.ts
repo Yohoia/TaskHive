@@ -4,23 +4,41 @@ import { fileURLToPath } from 'node:url';
 import { existsSync } from 'node:fs';
 import next from 'next';
 import { initializeStore, closeStore } from './store';
-import { closeStreams, startMachines } from './api';
-import { recoverWorkspaceDiffs } from './taskRuns';
-export { recoverWorkspaceDiffs } from './taskRuns';
+import { closeStreams, startMachines, startSchedules } from './api';
+import { recoverWorkspaceDiffs as recoverTaskRuns } from './taskRuns';
+import { recoverRestores } from './restore';
+import { applyPendingRestore, finishRestore } from './backup';
+// Startup repair: a rewind cut off before its restore step lands first (restore.ts), then
+// interrupted turns are checkpointed (taskRuns.ts).
+export async function recoverWorkspaceDiffs(): Promise<void> { await recoverRestores(); await recoverTaskRuns(); }
 import { serveRenderer } from './renderer';
 
 interface ServerOptions { port?: number; dataDir?: string; rendererDir?: string }
 export async function startLocalServer(options: ServerOptions = {}) {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
   const rendererDir = options.rendererDir ?? resolve(root, 'out/renderer');
-  initializeStore(options.dataDir ?? resolve(root, '.data'));
+  const dataDir = options.dataDir ?? resolve(root, '.data');
+  // A backup restore staged before the restart swaps the data dir in before the store opens, then
+  // re-creates Build worktrees from their branches before the usual recovery (backup.ts).
+  applyPendingRestore(dataDir);
+  initializeStore(dataDir);
+  await finishRestore();
   await recoverWorkspaceDiffs();
   // The API route (compiled by Next into its own bundle) forks the executor from this path.
   process.env.TASKHIVE_EXECUTOR_ENTRY ??= resolve(root, 'out/executor/index.js');
   await startMachines();
+  // The schedule sweep (schedules.ts); closeStreams stops it before the executor.
+  startSchedules();
   process.env.NEXT_TELEMETRY_DISABLED = '1';
-  const nextDir = resolve(root, 'src/server/next');
-  const nextApp = next({ dir: nextDir, dev: !existsSync(resolve(root, 'out/next/BUILD_ID')), webpack: true, hostname: '127.0.0.1' });
+  // A finished build serves from out/ alone (out/next-app + out/next); without one, Next runs in
+  // dev mode from its source dir.
+  const built = existsSync(resolve(root, 'out/next/BUILD_ID')) && existsSync(resolve(root, 'out/next-app/next.config.mjs'));
+  // Next checks distDir against a workspace root it finds by walking up to a lockfile; an
+  // installed app has none above it, so pin the root to the app dir (as Next's standalone
+  // server does) — out/next and out/next-app both sit inside it.
+  if (built) process.env.NEXT_PRIVATE_OUTPUT_TRACE_ROOT ??= root;
+  const nextDir = built ? resolve(root, 'out/next-app') : resolve(root, 'src/server/next');
+  const nextApp = next({ dir: nextDir, dev: !built, webpack: true, hostname: '127.0.0.1' });
   await nextApp.prepare();
   const handle = nextApp.getRequestHandler();
   let origin = '';

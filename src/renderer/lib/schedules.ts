@@ -1,33 +1,17 @@
 // Schedules: the API calls and the recurrence helpers of the original's schedule module
 // (web-beautified entry module 731: summary, next-run label, date options, draft ⇄ preset).
-// Creating or editing goes to the server as-is; the local server answers 501
-// schedule_runner_not_connected, which the caller shows.
+// The rule shape is TodoSchedule (packages/types/src/schedule.ts); the local server keeps the rules
+// and fires them (src/server/schedules.ts).
 import { api } from './api';
 import type { Todo } from '../../../packages/types/src/todo';
+import { TODO_SCHEDULE_KINDS, type TodoSchedule, type TodoScheduleKind, type TodoScheduleOutcome } from '../../../packages/types/src/schedule';
 import type { Translate } from './i18n';
 
-export const SCHEDULE_KINDS = ['hourly', 'daily', 'weekly', 'once'] as const;
-export type ScheduleKind = (typeof SCHEDULE_KINDS)[number];
-export type ScheduleOutcome = 'started' | 'skipped_busy' | 'skipped_quota' | 'skipped_no_agent' | 'skipped_offline' | 'failed';
-
-export interface Schedule {
-  id: string;
-  teamId: string;
-  todoId: string;
-  projectId?: string;
-  kind: ScheduleKind;
-  minute?: number;
-  hour?: number;
-  weekday?: number;
-  at?: number;
-  tz: string;
-  machineId?: string | null;
-  agent?: { agentId: string; thinkingLevel?: string | null } | null;
-  nextRunAt?: number | null;
-  lastFiredAt?: number | null;
-  lastOutcome?: ScheduleOutcome | null;
-  todo: (Todo & { projectName?: string }) | null;
-}
+export const SCHEDULE_KINDS = TODO_SCHEDULE_KINDS;
+export type ScheduleKind = TodoScheduleKind;
+export type ScheduleOutcome = TodoScheduleOutcome;
+// GET /api/schedules rows: the rule and its todo summary (null once the todo is deleted).
+export type Schedule = Omit<TodoSchedule, 'todo'> & { todo: NonNullable<TodoSchedule['todo']> | null };
 
 export interface ScheduleDraft { kind: ScheduleKind; minute: number; hour: number; weekday: number; date: string }
 

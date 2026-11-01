@@ -5,9 +5,15 @@
 // in-memory credential store and per-step provider registration (keys never touch disk),
 // extensions/context files/prompt templates off, events folded into the machine's frame shapes.
 // Talks to the server over the fork IPC channel instead of the machine's HTTP/SSE protocol.
+// Granted capabilities follow the machine's runStep (~25120–25188): skills materialized and handed
+// to the resource loader, connections opened before the session (mcp.ts), secrets only in the
+// bash spawn env; all of it is released when the step ends.
 import { mkdirSync } from 'node:fs';
 import { fillModelDefDefaults, type ModelProviderModelDef } from '../../packages/types/src/modelProvider';
 import type { ExecutorDone, ExecutorFrame, ExecutorInbound, ExecutorOutbound, ExecutorStep, RemoteToolDef } from '../shared/executor';
+import { closeMcpConnections, connectMcpServers, mcpToolDefinitions, type McpConnection } from './mcp';
+import { materializeSkills, mergeSessionSkills, removeStepSkills, repoSkillDirs, sweepStepSkills } from './skills';
+import { attachmentTool, prepareInput, userContent, type AttachmentScope } from './attachments';
 
 type Sdk = typeof import('@earendil-works/pi-coding-agent');
 type Session = Awaited<ReturnType<Sdk['createAgentSession']>>['session'];
@@ -15,12 +21,12 @@ type Session = Awaited<ReturnType<Sdk['createAgentSession']>>['session'];
 let sdkPromise: Promise<Sdk> | null = null;
 const loadSdk = () => (sdkPromise ??= import('@earendil-works/pi-coding-agent'));
 type Steer = Extract<ExecutorInbound, { type: 'steer' }>['entry'];
-interface StepState { session?: Session; cancelled: boolean; entries: Map<string, Steer>; settle?: (decision: 'continue' | 'finish') => void; interruptBash?: () => void; promptSteerId?: string }
+interface StepState { session?: Session; cancelled: boolean; entries: Map<string, Steer>; settle?: (decision: 'continue' | 'finish') => void; interruptBash?: () => void; promptSteerId?: string; preparing: AbortController; attachments?: AttachmentScope }
 const running = new Map<string, StepState>();
 function injectSteer(state: StepState, entry: Steer): void {
   if (state.entries.has(entry.id) || state.cancelled) return;
   state.entries.set(entry.id, entry);
-  state.session?.agent.steer({ role: 'user', content: entry.content, timestamp: entry.createdAt, steerId: entry.id } as never);
+  state.session?.agent.steer({ role: 'user', content: userContent(state.attachments, entry.content), timestamp: entry.createdAt, steerId: entry.id } as never);
   if (entry.interrupt) state.interruptBash?.();
 }
 const tasks = new Set<Promise<void>>();
@@ -38,7 +44,7 @@ async function shutdown(): Promise<void> {
   // waits for the agent to become idle. Exiting the Node process alone leaves bash alive.
   const aborts: Promise<void>[] = [];
   for (const state of running.values()) {
-    state.cancelled = true; state.settle?.('finish');
+    state.cancelled = true; state.settle?.('finish'); state.preparing.abort();
     if (state.session) aborts.push(state.session.abort());
   }
   await Promise.allSettled(aborts);
@@ -92,11 +98,15 @@ function callServerTool(stepId: string, name: string, params: unknown, signal?: 
 }
 
 async function runStep(step: ExecutorStep): Promise<void> {
-  const state: StepState = { cancelled: false, entries: new Map() };
+  const state: StepState = { cancelled: false, entries: new Map(), preparing: new AbortController(), attachments: step.attachments };
   running.set(step.stepId, state);
+  let mcpConns: McpConnection[] = [];
+  let skillsDir: string | null = null;
   const started = Date.now();
   const frame = (body: ExecutorFrame) => send({ type: 'frame', stepId: step.stepId, frame: body });
-  const finish = (result: Omit<ExecutorDone, 'durationMs'>) => send({ type: 'done', stepId: step.stepId, result: { ...result, durationMs: Date.now() - started } });
+  // The checkpoint a rewind truncates this conversation's session to (restore.ts).
+  const leaf = () => (step.persistent && state.session ? { sessionLeafEntryId: state.session.sessionManager.getLeafId() ?? null } : {});
+  const finish = (result: Omit<ExecutorDone, 'durationMs'>) => send({ type: 'done', stepId: step.stepId, result: { ...result, ...leaf(), durationMs: Date.now() - started } });
 
   let settledText = '';
   let liveText = '';
@@ -124,6 +134,9 @@ async function runStep(step: ExecutorStep): Promise<void> {
     }
     mkdirSync(step.cwd, { recursive: true });
     mkdirSync(step.sessionDir, { recursive: true });
+    sweepStepSkills(step.agentDir);
+    const materialized = materializeSkills(step.skills, step.agentDir, step.stepId);
+    skillsDir = materialized.dir;
     const notes = step.appendSystemPrompt;
     const loader = new sdk.DefaultResourceLoader({
       cwd: step.cwd,
@@ -132,7 +145,10 @@ async function runStep(step: ExecutorStep): Promise<void> {
       noPromptTemplates: true,
       noThemes: true,
       noContextFiles: true,
+      // createSession2's skillOpts: only the step's own skills plus the repository's.
       noSkills: true,
+      additionalSkillPaths: repoSkillDirs(step.repoDir),
+      skillsOverride: (repo: { skills: never[]; diagnostics: unknown }) => mergeSessionSkills(materialized.skills as never[], repo),
       ...(step.systemPrompt ? { systemPrompt: step.systemPrompt } : {}),
       ...(notes ? { appendSystemPromptOverride: (base: string[]) => [...base, notes] } : {}),
     } as never);
@@ -144,28 +160,37 @@ async function runStep(step: ExecutorStep): Promise<void> {
     // Reuse pi's local shell backend; only the explicit interrupt flag aborts these commands.
     const commands = new Set<{ controller: AbortController; onData: (data: Buffer) => void }>();
     const baseBash = sdk.createLocalBashOperations();
-    const bash = sdk.createBashToolDefinition(step.cwd, { operations: { exec: async (command, cwd, options) => {
-      const entry = { controller: new AbortController(), onData: options.onData }; commands.add(entry);
-      try { return await baseBash.exec(command, cwd, { ...options, signal: options.signal ? AbortSignal.any([options.signal, entry.controller.signal]) : entry.controller.signal }); }
-      finally { commands.delete(entry); }
-    } } });
+    // Secret values reach only bash's child-process env (the machine's spawnHook, ~25124), never
+    // the prompt, the session file or the MCP servers.
+    const secretEnv = step.secretEnv && Object.keys(step.secretEnv).length ? step.secretEnv : undefined;
+    const bash = sdk.createBashToolDefinition(step.cwd, {
+      ...(secretEnv ? { spawnHook: context => ({ ...context, env: { ...context.env, ...secretEnv } }) } : {}),
+      operations: { exec: async (command, cwd, options) => {
+        const entry = { controller: new AbortController(), onData: options.onData }; commands.add(entry);
+        try { return await baseBash.exec(command, cwd, { ...options, signal: options.signal ? AbortSignal.any([options.signal, entry.controller.signal]) : entry.controller.signal }); }
+        finally { commands.delete(entry); }
+      } },
+    });
     state.interruptBash = () => { for (const command of commands) { command.onData(Buffer.from('\n[command interrupted by explicit user instruction]\n')); command.controller.abort(); } };
+    const remoteNames = (step.remoteTools ?? []).map(def => def.name);
+    mcpConns = step.mcpServers?.length ? await connectMcpServers(step.mcpServers, step.mcpServerCredentials ?? [], state.preparing.signal) : [];
+    const mcpToolDefs = mcpConns.length && !state.cancelled ? await mcpToolDefinitions(mcpConns, [...step.tools, ...remoteNames]) : [];
     const { session } = await sdk.createAgentSession({
       cwd: step.cwd,
       agentDir: step.agentDir,
       model,
       modelRuntime: runtime,
       resourceLoader: loader,
-      // Like the machine, the allowlist names the remote tools too (machine-dist.js:25174).
-      tools: [...step.tools, ...(step.remoteTools ?? []).map(def => def.name)],
-      customTools: [...remoteTools(step), ...(step.tools.includes('bash') ? [bash] : [])] as never,
+      // Like the machine, the allowlist names the remote and MCP tools too (machine-dist.js:25174).
+      tools: [...step.tools, ...remoteNames, ...mcpToolDefs.map(def => def.name), ...(step.attachments ? ['attachment'] : [])],
+      customTools: [...remoteTools(step), ...mcpToolDefs, ...(step.tools.includes('bash') ? [bash] : []), ...(step.attachments ? [attachmentTool(step.attachments)] : [])] as never,
       sessionManager,
       settingsManager: sdk.SettingsManager.inMemory(),
       thinkingLevel: (step.agent.thinkingLevel || undefined) as never,
     });
     state.session = session;
     session.agent.steeringMode = 'all';
-    for (const entry of state.entries.values()) session.agent.steer({ role: 'user', content: entry.content, timestamp: entry.createdAt, steerId: entry.id } as never);
+    for (const entry of state.entries.values()) session.agent.steer({ role: 'user', content: userContent(state.attachments, entry.content), timestamp: entry.createdAt, steerId: entry.id } as never);
     frame({ type: 'stage', stage: 'prepare', state: 'done' });
     if (state.cancelled) {
       finish({ text: '', stopReason: 'aborted', cancelled: true });
@@ -237,7 +262,8 @@ async function runStep(step: ExecutorStep): Promise<void> {
       }
     });
     frame({ type: 'stage', stage: 'model', state: 'start' });
-    await session.prompt(step.prompt);
+    const promptWith = (text: string) => { const input = prepareInput(step.attachments, text); return session.prompt(input.text, input.images.length ? { images: input.images } : undefined); };
+    await promptWith(step.prompt);
     // A two-phase finish closes the race between the last model call and server acceptance.
     // The server either supplies pending messages to this same session or seals the turn.
     while (!state.cancelled && !shuttingDown) {
@@ -247,8 +273,8 @@ async function runStep(step: ExecutorStep): Promise<void> {
       const entries = [...state.entries.values()]; if (!entries.length) continue;
       session.agent.clearSteeringQueue();
       const first = entries[0]; state.promptSteerId = first.id;
-      for (const entry of entries.slice(1)) session.agent.steer({ role: 'user', content: entry.content, timestamp: entry.createdAt, steerId: entry.id } as never);
-      await session.prompt(first.content);
+      for (const entry of entries.slice(1)) session.agent.steer({ role: 'user', content: userContent(state.attachments, entry.content), timestamp: entry.createdAt, steerId: entry.id } as never);
+      await promptWith(first.content);
     }
     frame({ type: 'stage', stage: 'model', state: 'done' });
     const failed = lastStopReason === 'error' && !state.cancelled;
@@ -264,6 +290,8 @@ async function runStep(step: ExecutorStep): Promise<void> {
     finish({ text: settledText + liveText, error: error instanceof Error ? error.message : String(error), cancelled: state.cancelled, usage });
   } finally {
     try { state.session?.dispose(); } catch { /* already disposed */ }
+    await closeMcpConnections(mcpConns);
+    removeStepSkills(skillsDir);
     running.delete(step.stepId);
   }
 }
@@ -324,7 +352,7 @@ process.on('message', (raw: unknown) => {
   if (message.type === 'cancel') {
     const state = running.get(message.stepId);
     if (!state) return;
-    state.cancelled = true; state.settle?.('finish');
+    state.cancelled = true; state.settle?.('finish'); state.preparing.abort();
     void state.session?.abort().catch(() => undefined);
   }
 });

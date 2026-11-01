@@ -19,6 +19,7 @@ import { localizeApiError } from '../../lib/apiErrors';
 import { bcp47, useT } from '../../lib/i18n';
 import type { TodoPhase } from '../../../../packages/types/src/todo';
 import { SpecMarkdown } from '../../components/todo/SpecMarkdown';
+import { AgentMemories } from '../../components/memory/AgentMemories';
 
 const TABS = [
   { key: 'agent', labelKey: 'chief.agent' },
@@ -229,16 +230,20 @@ export default function ChiefSettingsPage() {
     </View>
   );
 
+  // The hint, then the agent's own memory list (original entry ~164960–164988).
   const renderMemoryTab = () => actor ? (
-    <Text className="text-xs leading-5 text-content-tertiary">
-      {t('chief.memory_moved_hint')}{' '}
-      <Text
-        className="font-medium text-indigo-500"
-        onPress={() => router.push({ pathname: '/resources/agents/[id]', params: { id: actor.id, name: actor.displayName } })}
-      >
-        {t('chief.memory_open_agent', { name: actor.displayName })}
+    <View className="gap-4">
+      <Text className="text-xs leading-5 text-content-tertiary">
+        {t('chief.memory_moved_hint')}{' '}
+        <Text
+          className="font-medium text-indigo-500"
+          onPress={() => router.push({ pathname: '/resources/agents/[id]', params: { id: actor.id, name: actor.displayName } })}
+        >
+          {t('chief.memory_open_agent', { name: actor.displayName })}
+        </Text>
       </Text>
-    </Text>
+      {teamId ? <AgentMemories teamId={teamId} agentId={actor.id} isAdmin={isAdmin} /> : null}
+    </View>
   ) : (
     <ListCard>
       <ListRow>

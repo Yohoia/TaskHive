@@ -7,12 +7,20 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { getStore } from './store';
+import { handleAttachments, heldBy, releaseAttachments, sweepAttachments } from './attachments';
 import { autoTitleFrom } from '../../packages/core/src/markdownExcerpt';
 import { RunError, activeRunOf, cancelConversationRun, closeConversationStreams, messagesOf, openConversationStream, settleRuns, startChiefTurn, stopExecutor } from './runs';
 import { cancelBuildStep, mergeBuild, postBuildStep, startBuilds, todoAction } from './taskRuns';
 import { BUSY_TODO_PHASES, assertAgent, assertAssignment, createTodo, updateTodo } from './todos';
 import { chiefToolset, messageChips } from './chiefTools';
 import { diffFile, diffResponse, inspectRepository, textDiff } from './workspace';
+import { assertBaseBranch, handleRepository } from './repository';
+import { createSchedule, deleteSchedule, listSchedules, startScheduler, stopScheduler, sweepSchedules, updateSchedule } from './schedules';
+import { memoryCounts, memoryRoute } from './memory';
+import { deleteAgent, deleteTodo, secretPatch } from './resources';
+import { decideCard, submitInputCard } from './cards';
+import { ensurePhysicalRestore, restoreBuild, withRestorePoints } from './restore';
+import { applyPendingRestore, backupMutationBlock, closeBackups, finishRestore, handleBackup } from './backup';
 
 type Row = { id: string; [key: string]: any };
 type Body = Record<string, any>;
@@ -105,7 +113,15 @@ function openStream(req: IncomingMessage, res: ServerResponse, teamId: string): 
 }
 const machinePublish = (teamId: string, type: string, doc: Row) => type === 'machine_delete' ? emit(teamId, { type, machineId: doc.id, v: doc.v }) : publish(teamId, type, doc);
 export const startMachines = () => initializeMachines(machinePublish);
+// The schedule sweep runs in this process; tests pass an injected clock and no timers.
+export const startSchedules = (options?: { now?: () => number; timers?: boolean }) => startScheduler(publish, emit, options);
+export { sweepSchedules };
+export { sweepAttachments };
+// Startup steps of a staged restore (index.ts runs them around initializeStore; tests call them).
+export { applyPendingRestore, finishRestore };
 export async function closeStreams(): Promise<void> {
+  await stopScheduler();
+  closeBackups();
   closeMachines();
   for (const streams of bus().streams.values()) for (const stream of streams) { clearInterval(stream.timer); stream.response.end(); }
   bus().streams.clear();
@@ -140,10 +156,9 @@ function searchTodos(teamId: string, query: string): Row[] {
 }
 function assertProject(projectId: string, teamId: string): void { owned('projects', projectId, teamId); }
 function cascadeProject(doc: Row): void {
-  for (const todo of rows('todos').filter(row => row.projectId === doc.id)) {
-    store().delete('todos', todo.id);
-    for (const schedule of rows('schedules').filter(row => row.todoId === todo.id)) store().delete('schedules', schedule.id);
-  }
+  for (const todo of rows('todos').filter(row => row.projectId === doc.id)) store().delete('todos', todo.id);
+  // projectId rides project-deletion cascades (index.ts:1798), orphaned rules included.
+  for (const schedule of rows('schedules').filter(row => row.projectId === doc.id)) store().delete('schedules', schedule.id);
   for (const collection of ['tags', 'secrets']) for (const row of rows(collection).filter(row => row.projectId === doc.id)) store().delete(collection, row.id);
   store().delete('projects', doc.id);
 }
@@ -163,7 +178,7 @@ if (!chief.agentActor) throw new ApiError(409, 'No agent configured for the chie
 const agent = { ...chief.agentActor, thinkingLevel: chief.chief.agent?.thinkingLevel ?? chief.agentActor.thinkingLevel ?? null };
 const clientMessageId = answer ? `answer-${answer.doc.id}` : typeof body.clientMessageId === 'string' && /^[\w-]{1,80}$/.test(body.clientMessageId) ? body.clientMessageId : undefined;
 // The team tools act for the local user through the chief's agent (chiefTools.ts).
-const toolset = chiefToolset({ teamId, chiefId: chief.chief.id, agent: chief.agentActor, user: me, publish });
+const toolset = chiefToolset({ teamId, chiefId: chief.chief.id, agent: chief.agentActor, user: me, publish, emit });
 const machineId = selectMachine(teamId, chief.chief.machineId);
 const { runId } = startChiefTurn({ teamId, machineId, thread, content, clientMessageId, agent, toolset, questionAnswer: answer, onDocument: doc => publish(teamId, 'document', doc), onFinished: next => publish(teamId, 'chief_thread', next) });
 const now = Date.now();
@@ -178,6 +193,13 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
     const path = decodeURIComponent(url.pathname).replace(/\/$/, '');
     if (method !== 'GET' && method !== 'HEAD' && req.headers.origin && req.headers.origin !== url.origin) throw new ApiError(403, 'cross_origin_request_rejected');
+    // TaskHive-only backup/restore (backup.ts) streams its own bodies; while a restore stages or
+    // waits for the restart, every other change is refused.
+    const restoreBlock = backupMutationBlock(method, path);
+    if (restoreBlock) throw new ApiError(409, restoreBlock);
+    if (await handleBackup(req, res, path, method)) return;
+    // Attachments read their own (binary, multipart) bodies before readBody (attachments.ts).
+    if (await handleAttachments(req, res)) return;
     const body = ['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) ? await readBody(req) : {};
     await initializeMachines(machinePublish);
     const me = entity('users', 'local-user');
@@ -258,13 +280,14 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         if (method === 'GET') return json(res, project);
         if (method === 'PATCH') {
           const patch = pick(body, ['description', 'defaultBranch']); if ('name' in body) patch.name = text(body.name, 'name');
+          if ('defaultBranch' in body) await assertBaseBranch(project, body.defaultBranch);
           // A project icon is stored inline (the local build has no upload store): a small data: image or null.
           if ('iconUrl' in body) { if (body.iconUrl !== null && !(typeof body.iconUrl === 'string' && /^data:image\/(png|jpeg|webp);base64,/.test(body.iconUrl) && body.iconUrl.length <= 300000)) throw new ApiError(400, 'invalid_iconUrl'); patch.iconUrl = body.iconUrl; }
           const value = update('projects', project, patch); publish(project.teamId, 'project', value); return json(res, value);
         }
         if (method === 'DELETE') {
           if (rows('todos').some(row => row.projectId === project.id && BUSY_TODO_PHASES.includes(row.phase))) throw new ApiError(409, 'run_active');
-          store().transaction(() => cascadeProject(project)); emit(project.teamId, { type: 'project_delete', projectId: project.id, v: (project.v ?? 0) + 1 }); return json(res, { ok: true });
+          const held = heldBy('project', project.id); store().transaction(() => cascadeProject(project)); releaseAttachments(held); emit(project.teamId, { type: 'project_delete', projectId: project.id, v: (project.v ?? 0) + 1 }); return json(res, { ok: true });
         }
       }
       if (action === 'todos') {
@@ -275,6 +298,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         if (method === 'GET') return json(res, rows('tags').filter(doc => doc.projectId === project.id));
         if (method === 'POST') { const value = store().put('tags', { id: id('tag'), teamId: project.teamId, projectId: project.id, name: text(body.name, 'name', 60), color: typeof body.color === 'string' ? body.color : 'gray', createdAt: Date.now(), v: 1 }); publish(project.teamId, 'tag', value); return json(res, value, 201); }
       }
+      // Read-only Git browsing of the bound local repository (repository.ts).
+      if (await handleRepository(req, res, project, action, url)) return;
       throw new ApiError(501, 'project_operation_not_implemented');
     }
     const tagMatch = path.match(/^\/api\/tags\/([^/]+)$/);
@@ -300,10 +325,12 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     const todoMatch = path.match(/^\/api\/todos\/([^/]+)(?:\/(.*))?$/);
     if (todoMatch) {
       const todo = entity('todos', todoMatch[1]); const action = todoMatch[2] ?? '';
+      // A reset drops the todo's builds, and with them what only their conversations named (attachments.ts).
+      if (action === 'reset' && method === 'POST') { const held = heldBy('todo', todo.id); const value = todoAction(todo.id, action, publish); releaseAttachments(held); return json(res, value); }
       if (['complete', 'reset', 'uncomplete', 'reopen', 'close'].includes(action) && method === 'POST') return json(res, todoAction(todo.id, action, publish));
       if (!action && method === 'GET') return json(res, todo);
       if (!action && method === 'PATCH') return json(res, updateTodo(todo, body, publish));
-      if (!action && method === 'DELETE') { if (BUSY_TODO_PHASES.includes(todo.phase)) throw new ApiError(409, 'run_active'); store().delete('todos', todo.id); emit(todo.teamId, { type: 'todo_delete', todoId: todo.id, projectId: todo.projectId, v: (todo.v ?? 1) + 1 }); return json(res, { ok: true }); }
+      if (!action && method === 'DELETE') { deleteTodo(todo, emit); return json(res, { ok: true }); }
       if (action === 'checklist' && method === 'GET') return json(res, []);
       throw new ApiError(501, 'todo_operation_not_implemented');
     }
@@ -351,7 +378,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         for (const row of calls) { const key = dayKey(row.at); const day = days.get(key) ?? { day: key, tokens: 0, costUsd: 0 }; day.tokens += (row.inputTokens ?? 0) + (row.outputTokens ?? 0); day.costUsd += row.costUsd ?? 0; days.set(key, day); }
         return json(res, { fetchedAt: now, runtimes: calls.length ? ['pi'] : [], days: [...days.values()], week: range(7), days30: range(30), year: range(365) });
       }
-      if (action === 'agents/memory-counts' && method === 'GET') return json(res, {});
+      if (action === 'agents/memory-counts' && method === 'GET') return json(res, memoryCounts(teamId));
       if (action === 'chief') {
         const data = chiefData(teamId);
         if (method === 'GET') return json(res, data);
@@ -372,7 +399,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         if (!threadMatch[2] && method === 'PATCH') return json(res, { thread: update('threads', thread, pick(body, ['title', 'briefSeenAt', 'waitingDoneAt'])) });
         if (!threadMatch[2] && method === 'DELETE') {
           if (activeRunOf(thread.id)) throw new ApiError(409, 'run_active');
+          const held = heldBy('thread', thread.id);
           store().transaction(() => { store().delete('threads', thread.id); for (const message of messagesOf(thread.id)) store().delete('messages', message.id); for (const doc of rows('documents').filter(d => d.buildId === thread.id)) store().delete('documents', doc.id); for (const steer of rows('steers').filter(s => s.conversationId === thread.id)) store().delete('steers', steer.id); });
+          releaseAttachments(held);
           return json(res, { ok: true });
         }
         if (threadMatch[2] === 'steps' && method === 'POST') {
@@ -399,17 +428,17 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         }
         const doc = key ? owned(collection, key, teamId) : undefined;
         if (child) {
-          if (collection === 'agents' && ['tasks', 'memories'].includes(child) && method === 'GET') return json(res, []);
+          // Agent memory (memory.ts): list, one entry / one version, history, admin edit and delete.
+          if (collection === 'agents' && (child === 'memories' || child.startsWith('memories/'))) return json(res, memoryRoute(teamId, doc!, child.slice('memories'.length + 1), method, url, body, me, rows('members').some(row => row.teamId === teamId && row.actorId === me.id && row.role === 'admin')));
+          if (collection === 'agents' && child === 'tasks' && method === 'GET') return json(res, []);
           if (collection === 'skills' && child === 'history' && method === 'GET') return json(res, []);
           if (collection === 'skills' && child === 'file' && method === 'GET') { const file = doc!.files.find((file: Body) => file.name === url.searchParams.get('fileName')); if (!file) throw new ApiError(404, 'file_not_found'); return json(res, { ...file }); }
           throw new ApiError(501, 'resource_operation_not_implemented');
         }
         if (method === 'GET') return json(res, doc ? publicDoc(doc) : rows(collection).filter(row => row.teamId === teamId).map(publicDoc));
         if (method === 'DELETE' && doc) {
-          if (collection === 'agents') {
-            store().transaction(() => { store().delete(collection, doc.id); for (const member of rows('members').filter(row => row.actorId === doc.id && row.teamId === teamId)) store().delete('members', member.id); });
-            emit(teamId, { type: 'member_delete', actorId: doc.id, v: (doc.v ?? 1) + 1 });
-          } else if (collection === 'skills' || collection === 'mcp-servers') {
+          if (collection === 'agents') deleteAgent(teamId, doc, emit);
+          else if (collection === 'skills' || collection === 'mcp-servers') {
             // Agents keep id lists of their granted skills/connections; drop the deleted id from them
             // so later agent saves don't fail validation on a dangling reference.
             const field = collection === 'skills' ? 'skills' : 'mcpServers';
@@ -448,9 +477,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
             if ('models' in body && (!Array.isArray(body.models) || body.models.length > 500 || body.models.some((model: any) => !model || typeof model !== 'object' || typeof (model.id ?? model.modelId) !== 'string'))) throw new ApiError(400, 'invalid_models');
             if (typeof body.apiKey === 'string' && body.apiKey) { patch.encryptedApiKey = store().encrypt(body.apiKey); patch.hasApiKey = true; }
           } else if (collection === 'secrets') {
-            Object.assign(patch, pick(body, ['description']));
-            if (!doc) { patch.name = text(body.name, 'name'); if (rows('secrets').some(secret => secret.teamId === teamId && secret.name === patch.name && (secret.projectId ?? null) === (body.projectId ?? null))) throw new ApiError(409, 'duplicate_name'); if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(patch.name)) throw new ApiError(400, 'invalid_name'); patch.projectId = body.projectId ?? null; if (patch.projectId) assertProject(patch.projectId, teamId); }
-            if (!doc || 'value' in body) { if (typeof body.value !== 'string' || !body.value) throw new ApiError(400, 'invalid_value'); patch.encryptedValue = store().encrypt(body.value); }
+            // resources.ts: the same validation the Chief's set_secret card goes through.
+            Object.assign(patch, secretPatch(teamId, doc, body));
           } else if (collection === 'mcp-servers') {
             Object.assign(patch, pick(body, ['label', 'slug', 'transport', 'url', 'command', 'args', 'description']));
             if ('slug' in patch && !(typeof patch.slug === 'string' && /^[a-z0-9][a-z0-9_-]*$/.test(patch.slug))) throw new ApiError(400, 'invalid_slug');
@@ -495,29 +523,33 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         return json(res, value, 201);
       }
     }
+    // Schedules (module 1590 list/delete entry:204286–204292; ScheduleEditModal save entry:121115–121131):
+    // rules, validation and the sweep live in schedules.ts.
     const scheduleMatch = path.match(/^\/api\/schedules(?:\/([^/]+))?$/);
     if (scheduleMatch) {
-      const key = scheduleMatch[1]; const doc = key ? entity('schedules', key) : undefined;
+      const key = scheduleMatch[1];
       if (method === 'GET' && !key) {
         const teamId = text(url.searchParams.get('team'), 'team'); team(teamId);
-        return json(res, rows('schedules').filter(row => row.teamId === teamId).map(row => ({ ...row, todo: store().get('todos', row.todoId) ?? null })));
+        return json(res, listSchedules(teamId));
       }
-      if (method === 'DELETE' && doc) { store().delete('schedules', doc.id); return json(res, { ok: true }); }
-      if ((method === 'POST' && !key) || (method === 'PATCH' && doc)) {
-        // Schedules require a runner; saving an inert recurrence would imply execution that does not exist.
-        throw new ApiError(501, 'schedule_runner_not_connected');
-      }
+      if (method === 'POST' && !key) return json(res, createSchedule(body, me.id, publish), 201);
+      if (method === 'PATCH' && key) return json(res, updateSchedule(key, body, me.id, publish));
+      if (method === 'DELETE' && key) { deleteSchedule(key, me.id, emit); return json(res, { ok: true }); }
     }
     // Builds (module 1164): GET the bare Build; steps POST/DELETE and merge return at once.
     const buildMatch = path.match(/^\/api\/builds\/([^/]+)(?:\/(steps|merge))?$/);
     if (buildMatch) {
       const build = entity('builds', buildMatch[1]); entity('todos', build.todoId);
       if (!buildMatch[2] && method === 'GET') return json(res, build);
+      if (buildMatch[2] && method === 'POST') await ensurePhysicalRestore(build.id, publish);
       if (buildMatch[2] === 'steps' && method === 'POST') return json(res, postBuildStep(build.id, body, publish));
       if (buildMatch[2] === 'steps' && method === 'DELETE') return json(res, cancelBuildStep(build.id, url.searchParams.get('runId'), url.searchParams.get('discard') === '1', undefined, publish));
       if (buildMatch[2] === 'merge' && method === 'POST') return json(res, await mergeBuild(build.id, body, publish));
       throw new ApiError(501, 'build_operation_not_implemented');
     }
+    // Chief confirm/input cards (cards.ts; modules 1398/1401).
+    const cardMatch = path.match(/^\/api\/documents\/([^/]+)\/(decision|input)$/);
+    if (cardMatch && method === 'POST') return json(res, cardMatch[2] === 'decision' ? decideCard(cardMatch[1], body, publish, emit) : submitInputCard(cardMatch[1], body, publish));
     // Documents (index.ts:2056; module 969 entry:113600–113636, module 1423 entry:171713–171734).
     const documentMatch = path.match(/^\/api\/documents\/([^/]+)(?:\/(versions|diff|diff\/file))?$/);
     if (documentMatch && method === 'GET') {
@@ -526,7 +558,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       else entity('todos', doc.todoId);
       const siblings = () => rows('documents').filter(row => row.buildId === doc.buildId && row.kind === doc.kind);
       if (!documentMatch[2]) return json(res, doc);
-      if (documentMatch[2] === 'versions') return json(res, { versions: siblings().sort((a, b) => b.version - a.version || b.createdAt - a.createdAt) });
+      if (documentMatch[2] === 'versions') { const versions = siblings().sort((a, b) => b.version - a.version || b.createdAt - a.createdAt); return json(res, { versions: doc.questionScope ? versions : withRestorePoints(versions) }); }
       const againstId = url.searchParams.get('against');
       const against = againstId ? siblings().find(row => row.id === againstId) : undefined;
       if (againstId && !against) throw new ApiError(404, 'document_not_found');
@@ -560,13 +592,15 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
           if (body.clientMessageId != null && (typeof body.clientMessageId !== 'string' || !/^[\w-]{1,80}$/.test(body.clientMessageId))) throw new ApiError(400, 'invalid_clientMessageId');
           const queued = await enqueueSteer(thread.id, { ...body, content });
           if (queued) return json(res, queued);
-          if (thread.todoId) return json(res, resumeSteer(thread.id, { ...body, content }, publish));
+          if (thread.todoId) { await ensurePhysicalRestore(thread.id, publish); return json(res, resumeSteer(thread.id, { ...body, content }, publish)); }
           const latest = entity('threads', thread.id);
           if (body.runId != null && messagesOf(thread.id).filter(m => m.role === 'assistant').at(-1)?.id !== body.runId) throw new ApiError(409, 'run_view_outdated');
           return json(res, postChiefMessage(latest.teamId, latest, { content, clientMessageId: body.clientMessageId }, me));
         }
       }
       if (conversation[2] === 'stream' && method === 'GET') return openConversationStream(req, res, thread.id);
+      // Checkpoint rewind (restore.ts): Builds only; Chief topics are not rewound locally.
+      if (conversation[2] === 'restore' && method === 'POST') { if (!thread.todoId) throw new ApiError(501, 'restore_not_available'); return json(res, await restoreBuild(thread.id, body, publish)); }
       throw new ApiError(501, 'runtime_not_connected');
     }
     if (path === '/api/whats-new' && method === 'GET') return json(res, { entries: [], hasUnread: false, unreadMajor: false });

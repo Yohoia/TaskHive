@@ -17,21 +17,25 @@ import { api } from '../../lib/api';
 import { localizeApiError } from '../../lib/apiErrors';
 import {
   agentPhaseForTodo, cancelBuildStep, gateForPhase, isBuildSuperseded, parseDocMarkers, postBuildStep,
-  refreshBuild, revisionSideForPhase, stripDocMarkers, useLiveBuild,
+  refreshBuild, restoreConversation, revisionSideForPhase, stripDocMarkers, useLiveBuild,
 } from '../../lib/builds';
+import { canRestoreInPhase, restoreAnchors } from '../../../../packages/types/src/restore';
 import { useConversation, type LiveTurn } from '../../lib/conversation';
 import { useT, type TKey, type Translate } from '../../lib/i18n';
 import { useStore } from '../../lib/store';
 import { membersStore, teamsStore, sessionStore, type Actor, type ChatMessage, type MessagesResponse } from '../../lib/stores';
 import { toast } from '../../lib/toast';
 import { assignedAgentId, findActor } from '../../lib/todos';
-import { Button, Modal } from '../ui';
+import { Button, ConfirmDialog, Modal } from '../ui';
 import { Icon } from '../icons';
 import { ActorAvatar } from './ActorAvatar';
 import { PickList } from './Assignment';
 import { StopConfirm } from './RunDialogs';
 import { SpecMarkdown } from './SpecMarkdown';
 import { SteerQueue } from '../chat/SteerQueue';
+import { useComposerAttachments, useModelImageSupport } from '../../lib/attachments';
+import { AttachButton, ComposerAttachments, ModelImageNotice, UserBubbleBody } from '../attachments/Attachments';
+import { MemoryNoticeLine, memoryNoticeOf } from '../memory/MemoryChangedNotice';
 
 const COLUMN = { width: '100%' as const, maxWidth: 768, alignSelf: 'center' as const };
 
@@ -71,8 +75,20 @@ function failedTurnId(messages: ChatMessage[]): string | null {
 }
 
 
-function MessageRow({ message, actorOf, onDocOpen, retry, conversationId, turnBusy }: {
-  conversationId: string; turnBusy?: boolean;
+type RestoreControl = { onPress: () => void; loading: boolean; blocked?: string };
+function RestoreButton({ control }: { control: RestoreControl }) {
+  const { t } = useT();
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel={control.blocked ?? t('chat.restore_here')} disabled={control.loading}
+      onPress={() => (control.blocked ? toast.info(control.blocked) : control.onPress())}
+      className={`h-6 w-6 items-center justify-center rounded-md hover:bg-surface-hover ${control.blocked || control.loading ? 'opacity-50' : ''}`}>
+      <Icon name="restore" size={13} className="text-content-tertiary" />
+    </Pressable>
+  );
+}
+
+function MessageRow({ message, actorOf, onDocOpen, retry, conversationId, turnBusy, restore }: {
+  conversationId: string; turnBusy?: boolean; restore?: RestoreControl;
   message: ChatMessage; actorOf: (message: ChatMessage) => Actor | null; onDocOpen?: (docId: string) => void;
   retry?: { loading: boolean; onRetry: () => void };
 }) {
@@ -80,11 +96,14 @@ function MessageRow({ message, actorOf, onDocOpen, retry, conversationId, turnBu
   const text = String(message.content ?? '');
   const [showNote, setShowNote] = useState(false);
   if (message.role === 'system') {
+    // memory_changed (types:3559): counts and a link to the agent's memory tab.
+    const memoryNotice = memoryNoticeOf(text);
+    if (memoryNotice) return <View className="items-center"><MemoryNoticeLine notice={memoryNotice} /></View>;
     const line = systemLine(t, text);
     let note: string | undefined;
     try { const payload = JSON.parse(text); if (payload.kind === 'review_requested' && typeof payload.note === 'string') note = payload.note; } catch {}
     return line ? <View className="items-center gap-1">
-      <Text className="text-center text-[11px] text-content-dim">{line}</Text>
+      <View className="flex-row items-center gap-1"><Text className="text-center text-[11px] text-content-dim">{line}</Text>{restore ? <RestoreButton control={restore} /> : null}</View>
       {note ? <Pressable accessibilityRole="button" onPress={() => setShowNote(value => !value)}><Text className="text-[11px] text-indigo-500">{t(showNote ? 'chat.review_note_hide' : 'chat.review_note_show')}</Text></Pressable> : null}
       {showNote && note ? <Text selectable className="text-xs text-content-secondary">{note}</Text> : null}
     </View> : null;
@@ -104,9 +123,11 @@ function MessageRow({ message, actorOf, onDocOpen, retry, conversationId, turnBu
         {user ? (
           <View className="max-w-full self-start rounded-lg rounded-tl-sm bg-surface-secondary px-3 py-2">
             {message.origin === 'steer' ? <Text className="mb-1 text-[10px] font-medium text-content-tertiary">{t('chat.steer_bubble')}</Text> : null}
-            <Text selectable className="text-sm leading-6 text-content">{text}</Text>
+            <UserBubbleBody text={text} />
           </View>
-        ) : message.isError ? (
+        ) : null}
+        {user && restore ? <View className="mt-0.5 flex-row"><RestoreButton control={restore} /></View> : null}
+        {user ? null : message.isError ? (
           <View className="flex-row flex-wrap items-center gap-1 self-start rounded-lg border border-danger/30 bg-danger/5 px-3 py-2">
             <Text selectable className="text-sm leading-6 text-danger">{body || t('common.failed')}</Text>
             {docs.map(id => <DocumentCard key={id} id={id} onOpen={onDocOpen} conversationId={conversationId} turnBusy={turnBusy} />)}
@@ -266,13 +287,21 @@ export function BuildConversation({ buildId, todo, onDocOpen }: { buildId: strin
   const build = useLiveBuild(buildId);
   const actorOf = useActorOf(todo);
   const onTurnEnd = useCallback(() => { void refreshBuild(buildId).catch(() => {}); }, [buildId]);
-  const { messages, live, steerPending, sendSteer, retractSteer, submit } = useConversation(null, buildId, { onTurnEnd });
+  const { messages, live, steerPending, sendSteer, retractSteer, submit, reload } = useConversation(null, buildId, { onTurnEnd });
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [stopAsk, setStopAsk] = useState(false);
   const [stopping, setStopping] = useState(false);
   const scrollRef = useRef<ScrollView>(null);
+  // Feedback and steers carry attachments like a Chief message (paperclip, paste, drop).
+  const inputRef = useRef<TextInput>(null);
+  const { teamId: currentTeamId } = useStore(teamsStore);
+  const teamId = (todo as { teamId?: string }).teamId ?? currentTeamId;
+  const files = useComposerAttachments(teamId, inputRef);
+  const members = useStore(membersStore);
+  const turnAgent = findActor(members, assignedAgentId(todo.assignment, agentPhaseForTodo(todo.phase)));
+  const imageSupport = useModelImageSupport(teamId, turnAgent as never);
   const phase = todo.phase;
   const busy = !!live || sending || BUSY_PHASES.includes(phase);
   const side = revisionSideForPhase(phase);
@@ -283,12 +312,37 @@ export function BuildConversation({ buildId, todo, onDocOpen }: { buildId: strin
   const failedMessage = messages?.find(message => message.id === failedId);
   const failedReview = failedMessage?.phase === 'plan_review' || failedMessage?.phase === 'implement_review';
   const retryEnabled = (phase === 'failed' || (failedReview && !!gate && !busy)) && !isBuildSuperseded(todo, buildId);
-  const canSend = !!draft.trim() && !sending && (live ? true : !busy);
+  const canSend = (!!draft.trim() || files.markers.length > 0) && !files.pending && !sending && (live ? true : !busy);
   const steerMode = !!live;
+  // Checkpoint rewind (restore.ts; web entry:210325): owner-only in the original — the local user
+  // owns every todo — at confirm/review/failed, never while a turn runs or once merged.
+  const anchors = useMemo(() => restoreAnchors(buildId, build?.runs ?? []), [buildId, build?.runs]);
+  const restorable = canRestoreInPhase(phase) && !busy && !build?.merged && !isBuildSuperseded(todo, buildId);
+  const [restoreAsk, setRestoreAsk] = useState<ChatMessage | null>(null);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const restoreTo = async (message: ChatMessage) => {
+    setRestoreAsk(null); setRestoringId(message.id);
+    const id = toast.loading(t('chat.restoring_toast'));
+    try {
+      const result = await restoreConversation(buildId, message.id);
+      await Promise.all([reload(), refreshBuild(buildId).catch(() => {})]);
+      if (result.restored) toast.success(t('chat.restored_toast'), { id }); else toast.error(t('chat.restore_failed'), { id });
+      // The message sent there goes back into the composer (module 703 restorePrefill).
+      if (message.role === 'user') { setDraft(String(message.content ?? '')); requestAnimationFrame(() => inputRef.current?.focus()); }
+    } catch (error) { toast.error(localizeApiError(t, error), { id }); }
+    finally { setRestoringId(null); }
+  };
+  const restoreControl = (message: ChatMessage): RestoreControl | undefined => {
+    if (!anchors.has(message.id) || isBuildSuperseded(todo, buildId) || (!restorable && !busy)) return undefined;
+    return { loading: restoringId === message.id, onPress: () => setRestoreAsk(message), blocked: build?.merged ? t('chat.restore_submitted') : busy ? t('chat.restore_blocked_busy') : undefined };
+  };
+  // Another window's rewind bumps historyEpoch: refetch the shortened history.
+  const epoch = useRef(build?.historyEpoch);
+  useEffect(() => { if (build?.historyEpoch !== undefined && epoch.current !== undefined && build.historyEpoch !== epoch.current) void reload(); epoch.current = build?.historyEpoch; }, [build?.historyEpoch, reload]);
 
   const send = async (interrupt = false) => {
-    const content = draft.trim();
-    if (!content || sending || (!steerMode && busy)) return;
+    const content = files.compose(draft);
+    if (!content || sending || files.pending || (!steerMode && busy)) return;
     setSending(true);
     scrollRef.current?.scrollToEnd({ animated: false });
     try {
@@ -300,7 +354,7 @@ export function BuildConversation({ buildId, todo, onDocOpen }: { buildId: strin
           phase: revision === 'plan' ? 'plan_revision' : 'implement_revision',
         });
       }
-      setDraft('');
+      setDraft(''); files.clear();
     } catch (error) {
       toast.error(localizeApiError(t, error));
     } finally {
@@ -348,6 +402,7 @@ export function BuildConversation({ buildId, todo, onDocOpen }: { buildId: strin
               actorOf={actorOf}
               onDocOpen={onDocOpen}
               retry={retryEnabled && message.id === failedId ? { loading: retrying, onRetry: () => void retry() } : undefined}
+              restore={restoreControl(message)}
             />
           ))}
           {live ? <LiveRow turn={live} actor={actorOf({ id: live.id, role: 'assistant', content: '', createdAt: live.createdAt, agent: live.agent, phase: live.phase })} /> : null}
@@ -356,9 +411,13 @@ export function BuildConversation({ buildId, todo, onDocOpen }: { buildId: strin
       {showComposer ? (
         <View className="px-3 pb-3 pt-1" style={COLUMN}>
           <SteerQueue rows={steerPending} onRetract={messageId => void retractSteer(messageId).catch(error => toast.error(localizeApiError(t, error)))} />
+          {files.hasImage && imageSupport.takes === false ? <ModelImageNotice model={imageSupport.label} agentId={turnAgent?.id} /> : null}
+          <ComposerAttachments markers={files.markers} onRemove={files.remove} />
           <View className="flex-row items-end gap-2 rounded-xl border border-line bg-surface-inset px-3 py-2">
             {canReview && !steerMode ? <AiReviewTrigger buildId={buildId} disabled={busy} planDocId={build?.planDocId} changesDocId={build?.changesDocId} /> : null}
+            <AttachButton onPress={files.pick} disabled={sending || (!steerMode && busy)} />
             <TextInput
+              ref={inputRef}
               accessibilityLabel={t('build.request_changes')}
               multiline
               editable={!sending && (steerMode || !busy)}
@@ -404,6 +463,7 @@ export function BuildConversation({ buildId, todo, onDocOpen }: { buildId: strin
           </View>
         </View>
       ) : null}
+      {restoreAsk ? <ConfirmDialog danger title={t('chat.restore_here')} message={t('chat.restore_confirm_hint')} confirmText={t('chat.restore_confirm')} cancelText={t('common.cancel')} onConfirm={() => void restoreTo(restoreAsk)} onClose={() => setRestoreAsk(null)} /> : null}
       {stopAsk ? <StopConfirm title={t('chat.stop_confirm_title')} confirmText={t('chat.stop')} onConfirm={stop} onClose={() => setStopAsk(false)} allowDiscard={phase !== 'plan_reviewing' && phase !== 'implement_reviewing'} /> : null}
     </View>
   );

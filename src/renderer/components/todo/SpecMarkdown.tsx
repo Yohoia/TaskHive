@@ -3,12 +3,12 @@
 // this is a small block/inline subset — headings, lists, task items, quotes, fenced code, rules,
 // bold/italic/code/links — whose task checkboxes are counted exactly like the original's
 // findTaskMarkers (lib/todos.ts), so toggling item n rewrites marker n of the source. Chip markers
-// (`[label](todo:|project:|doc:id)`) render as RefChip, after a backtick-wrapped marker is unwrapped
+// (`[label](todo:|project:|doc:id)`) render as RefChip, attachment markers as AttachmentChip, after a backtick-wrapped marker is unwrapped
 // like the original's normalizeContentMarkdown (index.ts:3453).
 import { Fragment, type ReactNode } from 'react';
 import { Linking, Pressable, Text, View } from 'react-native';
 import { Icon } from '../icons';
-import { ATTACHMENT_MARKER_RE } from '../../../../packages/types/src/attachments';
+import { AttachmentChip } from '../attachments/Attachments';
 import { unwrapCodeWrappedMarkers } from '../../../../packages/types/src/markers';
 import { CHIP_SCHEMES, RefChip } from './RefChip';
 
@@ -77,8 +77,7 @@ function parse(source: string): Block[] {
 const INLINE = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|!?\[[^\]]*\]\([^)\s]+\)|\*[^*\s][^*]*\*)/g;
 
 function inline(text: string): ReactNode[] {
-  const plain = text.replace(ATTACHMENT_MARKER_RE, (_marker, name: string) => (name ? `🖼 ${name}` : '🖼'));
-  return plain.split(INLINE).map((part, index) => {
+  return text.split(INLINE).map((part, index) => {
     if (!part) return null;
     if ((part.startsWith('**') && part.endsWith('**')) || (part.startsWith('__') && part.endsWith('__'))) {
       return <Text key={index} className="font-semibold text-content">{part.slice(2, -2)}</Text>;
@@ -89,6 +88,9 @@ function inline(text: string): ReactNode[] {
     const link = /^!?\[([^\]]*)\]\(([^)\s]+)\)$/.exec(part);
     if (link) {
       const href = link[2];
+      // `![name](attachment:key)` reads as an inline chip that opens the viewer (ContentMarkdown
+      // rewrites the image marker to a link, entry:155121–155126).
+      if (part.startsWith('!') && href.startsWith('attachment:')) return <AttachmentChip key={index} token={href.slice('attachment:'.length)} name={link[1]} />;
       const chip = /^([a-z]+):([A-Za-z0-9_-]+)$/.exec(href);
       if (chip && CHIP_SCHEMES.has(chip[1]) && !part.startsWith('!')) return <RefChip key={index} scheme={chip[1]} id={chip[2]} label={link[1]} />;
       const web = /^https?:\/\//.test(href);

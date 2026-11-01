@@ -48,6 +48,21 @@ export function modelServer(seen, options = {}) {
         else { frame({ content: 'Withdrawal request handled.' }); frame({}, 'stop'); }
         res.end('data: [DONE]\n\n'); return;
       }
+      // Chief confirm/input cards (src/server/cards.ts): "card fixture: <tool> <json args>" calls that
+      // tool once; any other Chief turn without a scripted branch acknowledges the user's message.
+      const chiefTurn = body.tools?.some(t => t.function.name === 'projects');
+      const cardCall = /^card fixture: (\w+) (.*)$/s.exec(userText);
+      if (chiefTurn && cardCall) {
+        if (!toolReply) { frame({ tool_calls: [{ index: 0, id: 'card-call', type: 'function', function: { name: cardCall[1], arguments: cardCall[2] } }] }); frame({}, 'tool_calls'); }
+        else { frame({ content: `Tool answered: ${body.messages.at(-1).content}` }); frame({}, 'stop'); }
+        res.end('data: [DONE]\n\n'); return;
+      }
+      if (chiefTurn && !questionFixture && !questionAnswer && !userText.startsWith('withdraw:') && userText !== 'machine chief hold' && userText !== 'chief hold') {
+        frame({ content: `Noted: ${userText}` }); frame({}, 'stop'); res.end('data: [DONE]\n\n'); return;
+      }
+      if (chiefTurn && userText === 'chief hold') {
+        frame({ content: 'Holding' }); const timer = setInterval(() => frame({ content: '.' }), 100); res.on('close', () => clearInterval(timer)); return;
+      }
       if (userText === 'machine chief hold') {
         frame({ content: 'Local Chief on registered worker' }); const timer = setInterval(() => frame({ content: '.' }), 100); res.on('close', () => clearInterval(timer)); return;
       }

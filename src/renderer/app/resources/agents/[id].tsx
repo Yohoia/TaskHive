@@ -2,7 +2,7 @@
 // header (name, runtime · model · id, role description), tasks in progress, the default run
 // configuration (model, thinking level), default skills, and permissions (opt-in tools, team
 // secrets, connections). Every change saves on its own, as in the original. The runtime is the
-// built-in pi locally; the memory tab shows what the server keeps (nothing until execution runs).
+// built-in pi locally; the memory tab is components/memory/AgentMemories (module 1395).
 import { type ReactNode, useCallback, useEffect, useState } from 'react';
 import { Pressable, Text, TextInput, View } from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
@@ -10,6 +10,7 @@ import { PageShell } from '../../../components/PageShell';
 import { Button, ConfirmDialog, LoadingRow, Select, Switch, Tabs, useTabParam } from '../../../components/ui';
 import { Icon } from '../../../components/icons';
 import { GrantPicker } from '../../../components/resources/GrantPicker';
+import { AgentMemories } from '../../../components/memory/AgentMemories';
 import { api } from '../../../lib/api';
 import { localizeApiError } from '../../../lib/apiErrors';
 import { toast } from '../../../lib/toast';
@@ -17,7 +18,7 @@ import { avatarInitial } from '../../../../../packages/core/src/avatar';
 import { useStore } from '../../../lib/store';
 import {
   fetchAgent, fetchModels, loadAgents, loadMcpServers, loadMembers, loadSkills, mcpStore, membersStore, skillsStore,
-  subscribeTeamEvents, teamsStore, type AgentActor, type TeamModel,
+  sessionStore, subscribeTeamEvents, teamsStore, type AgentActor, type TeamModel,
 } from '../../../lib/stores';
 import { bcp47, thinkingLabel, thinkingSelectOptions, useT, type TKey } from '../../../lib/i18n';
 import { resolveThinkingLevel, thinkingLevelsFor } from '../../../lib/thinking';
@@ -36,13 +37,13 @@ export default function AgentDetailPage() {
   const skills = useStore(skillsStore);
   const mcpServers = useStore(mcpStore);
   const members = useStore(membersStore);
+  const session = useStore(sessionStore).session;
   const [tab, setTab] = useTabParam(TABS);
   const [agent, setAgent] = useState<Agent | null>(null);
   const [missing, setMissing] = useState(false);
   const [models, setModels] = useState<TeamModel[] | null>(null);
   const [listsLoaded, setListsLoaded] = useState(false);
   const [tasks, setTasks] = useState<unknown[] | null>(null);
-  const [memories, setMemories] = useState<unknown[] | null>(null);
   const [memoryCount, setMemoryCount] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [pending, setPending] = useState<string | null>(null);
@@ -81,10 +82,9 @@ export default function AgentDetailPage() {
     else if ((event.type === 'member' || event.type === 'member_delete') && (event.actorId === id || (event.doc as { actorId?: string } | undefined)?.actorId === id)) void reloadAgent();
   }), [id, reloadAll, reloadAgent]);
 
-  useEffect(() => {
-    if (tab !== 'memory' || !teamId || !id) return;
-    void api<unknown[]>(`/api/teams/${encodeURIComponent(teamId)}/agents/${encodeURIComponent(id)}/memories`).then(setMemories, () => setMemories([]));
-  }, [tab, teamId, id]);
+  // The stat strip follows the memory tab's list (the original refetches the counts on leaving it).
+  const onMemoryCount = useCallback((count: number) => setMemoryCount(count), []);
+  const isAdmin = members.find(member => member.actorId === session?.esUserId)?.role !== 'member';
 
   const skillIds = new Set(skills.map(skill => skill.id));
   const serverIds = new Set(mcpServers.map(server => server.id));
@@ -328,6 +328,7 @@ export default function AgentDetailPage() {
                 busy={saving || pending === ALL_SECRETS}
                 onToggle={() => void patch({ secrets: secretsOn ? [] : [ALL_SECRETS] }, ALL_SECRETS)}
               />
+              <Text className="px-4 py-2 text-[11px] leading-4 text-content-dim">{t('agent_tools_local')}</Text>
               <View className="gap-2 px-4 py-3.5">
                 <View>
                   <Text className="text-sm text-content">{t('agent_modal.mcp_servers_heading')}</Text>
@@ -352,13 +353,7 @@ export default function AgentDetailPage() {
             <Button variant="danger" disabled={deleting} onPress={() => setConfirmDelete(true)}>{t('agent_modal.remove')}</Button>
           </View>
         ) : (
-          <View className="gap-1.5">
-            {memories === null ? <LoadingRow label={t('loading')} /> : (
-              <Text className="rounded-xl border border-line bg-surface-secondary px-4 py-6 text-center text-xs leading-5 text-content-dim">
-                {t('agent_modal.memories_empty')}
-              </Text>
-            )}
-          </View>
+          teamId ? <AgentMemories teamId={teamId} agentId={agent.id} isAdmin={isAdmin} onCount={onMemoryCount} /> : null
         )}
       </View>
 

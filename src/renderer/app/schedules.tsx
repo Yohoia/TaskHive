@@ -1,8 +1,8 @@
 // Schedules, following the original's page (web-beautified entry module 1590): the real list from
 // GET /api/schedules (each row carries its task, null once deleted), "New" in the header, an empty
 // state with the Chief hint. A row you own opens the edit dialog (remove lives there); someone
-// else's opens the task; one whose task is gone offers removal. Saving goes to the server, which
-// locally answers schedule_runner_not_connected; the dialog shows that error.
+// else's opens the task; one whose task is gone offers removal. The local server fires the rules;
+// its schedule / schedule_delete events (local) refresh next run, last run and the outcome dot.
 import { useCallback, useEffect, useState } from 'react';
 import { Text, View } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
@@ -50,7 +50,7 @@ export default function SchedulesPage() {
 
   // Rows embed their task: refetch when one of those tasks changes or goes away.
   useEffect(() => subscribeTeamEvents(event => {
-    if (event.type === 'reconnect') void reload();
+    if (event.type === 'reconnect' || event.type === 'schedule' || event.type === 'schedule_delete') void reload();
     else if (event.type === 'todo' || event.type === 'todo_delete') {
       const todoId = event.todoId ?? (event.doc as { id?: string } | undefined)?.id;
       if (todoId && schedules?.some(row => row.todoId === todoId)) void reload();
@@ -102,7 +102,7 @@ export default function SchedulesPage() {
         <View className="gap-2">
           {schedules.map(row => {
             const owned = !!row.todo && row.todo.ownerId === session?.esUserId;
-            const project = projects.find(item => item.id === (row.projectId ?? row.todo?.projectId));
+            const project = projects.find(item => item.id === row.projectId);
             return (
               <ScheduleRow
                 key={row.id}

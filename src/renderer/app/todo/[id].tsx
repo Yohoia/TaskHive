@@ -27,7 +27,8 @@ import { CenteredState } from '../../components/project/CenteredState';
 import { ScreenHeader } from '../../components/project/ScreenHeader';
 import { api } from '../../lib/api';
 import { localizeApiError } from '../../lib/apiErrors';
-import { gateForPhase, postBuildStep, refreshBuild, useDocVersions, useDocument, useLiveBuild } from '../../lib/builds';
+import { gateForPhase, postBuildStep, refreshBuild, restoreConversation, useDocVersions, useDocument, useLiveBuild, type DocVersion } from '../../lib/builds';
+import { canRestoreInPhase } from '../../../../packages/types/src/restore';
 import { useT } from '../../lib/i18n';
 import { useStore } from '../../lib/store';
 import { loadProjectTags, membersStore, projectsStore, sessionStore, subscribeTeamEvents } from '../../lib/stores';
@@ -54,6 +55,8 @@ export default function TodoDetailPage() {
   const [starting, setStarting] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  // Version rewind (web entry:210333): confirm, then POST restore {toMessageId, documentId}.
+  const [restoreVersion, setRestoreVersion] = useState<{ version: DocVersion; kind: ArtifactKind } | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [reopening, setReopening] = useState(false);
   const [startedBuildId, setStartedBuildId] = useState<string | null>(null);
@@ -333,6 +336,7 @@ export default function TodoDetailPage() {
             onSelect={docId => { setPickedDoc({ docId, isPlan }); if (docId === compareFrom) setCompareFrom(null); }}
             compareFromId={compareId}
             onCompare={setCompareFrom}
+            restore={!past && liveBuildId ? { enabled: canRestoreInPhase(phase) && !busy && !liveBuild?.merged, onRestore: version => setRestoreVersion({ version, kind: artifact }) } : undefined}
           />
         </>
       ) : null}
@@ -400,6 +404,17 @@ export default function TodoDetailPage() {
         />
       ) : null}
       {completeDialog}
+      {restoreVersion && liveBuildId ? (
+        <ConfirmDialog danger title={t(`chat.restore_${restoreVersion.kind}_version`, { version: restoreVersion.version.version })} message={t(`chat.restore_${restoreVersion.kind}_version_hint`, { version: restoreVersion.version.version })}
+          confirmText={t('chat.restore_confirm')} cancelText={t('common.cancel')} onClose={() => setRestoreVersion(null)}
+          onConfirm={() => {
+            const { version } = restoreVersion; setRestoreVersion(null);
+            const id = toast.loading(t('chat.restoring_toast'));
+            restoreConversation(liveBuildId, version.restoreMessageId!, version.id)
+              .then(result => { if (result.restored) toast.success(t('chat.restored_toast'), { id }); else toast.error(t('chat.restore_failed'), { id }); setPickedDoc(null); setCompareFrom(null); loadBuild(); load(); })
+              .catch(error => toast.error(localizeApiError(t, error), { id }));
+          }} />
+      ) : null}
       {confirmDelete ? (
         <ConfirmDialog
           title={t('todo_panel.delete_confirm')}

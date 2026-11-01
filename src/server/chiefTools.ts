@@ -19,6 +19,9 @@ import {
 } from '../../packages/types/src/build';
 import { PROJECT_MARKER_RE, SKILL_MARKER_RE, TODO_MARKER_RE, projectRefMarker, todoRefMarker } from '../../packages/types/src/markers';
 import type { RemoteToolDef } from '../shared/executor';
+import { createSchedule, deleteSchedule, deleteTodoSchedules, listSchedules, updateSchedule, validTimeZone, zonedTime } from './schedules';
+import { MAX_SCHEDULES_PER_TEAM } from '../../packages/types/src/schedule';
+import { memoryCounts } from './memory';
 
 type Row = { id: string; [key: string]: any };
 type Body = Record<string, any>;
@@ -41,7 +44,9 @@ const CHIEF_PROMPT = [
   'Writing a spec (create_todo, update_todo): four parts only, in order: (1) the user\'s ask quoted verbatim as a `>` quote, (2) confirmed facts, each with its source (the user\'s words, detected, or a named todo or doc), (3) execution constraints with their source, (4) open questions. Do not invent requirements, acceptance criteria or designs; the build agent establishes those. If missing information would change the work, ask instead of guessing. Read a todo with todos(id) before rewriting its spec.',
   'Referencing: name a todo as [#<seq>](todo:<todoId>) and a project as [<name>](project:<projectId>), exactly as tool results print them and never inside backticks, so the app shows them as chips.',
   '- When the user asks for independent review, run_review invites the named reviewer at the confirm/review gate. Its critique triggers one producer revision, then waits for the user again. Never request another round on your own; do not claim it finished until conversation shows the completed round.',
-  'Not available in this local build: schedules, merging from this conversation, GitHub, secrets and connections, remote machines, watches and timed wake-ups, creating projects or agents. When asked for one, say so plainly and point to what the user can do in the app; never claim it happened.',
+  // llms-full.txt "Schedules" › "You can also tell Chief in plain words", "Chief" › "Scheduling in plain words".
+  '- Scheduling: when the user asks for a recurring or one-time run ("every morning at eight", "tonight at 20:00"), set the rule with schedule_todo on the spot and confirm what you saved, including the next run it reports; remove one with unschedule_todo. Only schedule what the user explicitly asked for; if a schedule is your own idea, ask first. Times are the user\'s wall clock in their timezone. Each firing starts a fresh direct build that stops at review for the owner.',
+  'Not available in this local build: merging from this conversation, GitHub, connections and model providers (secrets go through set_secret / delete_secrets cards), remote machines, watches and timed wake-ups (a scheduled run does not report back to this conversation; read it with conversation), creating projects or agents. When asked for one, say so plainly and point to what the user can do in the app; never claim it happened.',
   'Answer in the language the user writes in.',
 ].join('\n');
 
@@ -98,6 +103,23 @@ export const CHIEF_TOOL_DEFS: RemoteToolDef[] = [
   write('complete_todos', 'Complete Todos', 'Mark accepted todos done (reversible with reopen_todos).', object({ todoIds }, ['todoIds'])),
   write('close_todos', 'Close Todos', 'Close dropped todos (reversible with reopen_todos).', object({ todoIds }, ['todoIds'])),
   write('reopen_todos', 'Reopen Todos', 'Reopen done or closed todos to their prior resting phase.', object({ todoIds }, ['todoIds'])),
+  // Schedule tools: names and parameters from the MCP table (llms-full.txt "Todo lifecycle and
+  // scheduled reruns"); scheduleId on schedule_todo edits a rule (changelog "The chief and the
+  // schedule tools can create or edit a rule with an agent too") — reconstructed.
+  read('schedules', 'Schedules', 'List the team\'s scheduled rerun rules (or one todo\'s with todoId): rule id, cadence, timezone, next run, last firing and outcome, machine and agent.', object({ todoId: str('Only this todo\'s rules.') })),
+  write('schedule_todo', 'Schedule Todo', `Create a scheduled rerun rule on a todo you own, or edit one with scheduleId. Each firing starts a fresh direct build from the default branch that stops at review. A team holds at most ${MAX_SCHEDULES_PER_TEAM} rules.`, object({
+    todoId: str('The todo.'), scheduleId: str('Edit this existing rule of the todo instead of creating one.'),
+    kind: { type: 'string', enum: ['hourly', 'daily', 'weekly', 'once'], description: 'hourly (minute), daily (hour, minute), weekly (weekday, hour, minute) or once (at).' },
+    minute: { type: 'integer', minimum: 0, maximum: 59, description: 'Minute of the hour, 0–59.' },
+    hour: { type: 'integer', minimum: 0, maximum: 23, description: 'Hour of the day, 0–23.' },
+    weekday: { type: 'integer', minimum: 0, maximum: 6, description: '0 = Sunday … 6 = Saturday.' },
+    at: str('once: ISO 8601 timestamp, e.g. 2026-11-01T20:00 (read in tz) or with an offset.'),
+    tz: str('IANA timezone, e.g. "Asia/Shanghai" or "America/New_York". Default: the user\'s timezone.'),
+    machineId: str('Pin the enrolled local machine by id; omit or null for automatic selection (the default).'),
+    agentId: str('Run as this agent (id or exact unique name). Omitted: the todo\'s own agent.'),
+    thinkingLevel: str('Thinking level for agentId.'),
+  }, ['todoId', 'kind'])),
+  write('unschedule_todo', 'Unschedule Todo', 'Remove one scheduled rerun rule (scheduleId) or, without it, every rule from a todo you own.', object({ todoId: str('The todo.'), scheduleId: str('The rule to remove.') }, ['todoId'])),
 ];
 
 // ── Results ──────────────────────────────────────────────────────────────────────────────────
@@ -126,6 +148,13 @@ const REASONS: Record<string, string> = {
   invalid_spec: 'the spec must be text',
   invalid_tagIds: 'a tag id is not a tag of this project',
   tag_not_found: 'a tag id does not exist',
+  not_owner: 'only the todo\'s owner can manage its schedules',
+  schedule_limit: `the team already holds ${MAX_SCHEDULES_PER_TEAM} schedule rules; remove one first`,
+  time_past: 'that time has already passed',
+  agent_not_in_team: 'that agent is not in this team',
+  invalid_timezone: 'tz must be an IANA timezone such as Asia/Shanghai',
+  schedule_not_found: 'no such schedule rule',
+  machine_not_found: 'no such enrolled machine in this team',
   [SUPERSEDED_BUILD_ERROR]: 'a newer build has started for it',
 };
 function reason(error: unknown, todo?: Row): string {
@@ -172,6 +201,8 @@ export interface ChiefContext {
   agent: Row;
   user: Row;
   publish: Publish;
+  // Team events without a doc (schedule_delete); optional so older callers keep working.
+  emit?: (teamId: string, event: Body) => void;
 }
 
 export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteToolDef[]; onTool: ToolHandler } {
@@ -238,7 +269,7 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
     agents() {
       const list = agents();
       if (!list.length) return 'This team has no agents; the user adds one on the Team page.';
-      return [...list.map(agent => `- ${agent.displayName} — agentId: ${agent.id}; model: ${agent.provider && agent.modelId ? `${agent.provider}/${agent.modelId}` : 'none set'}${agent.thinkingLevel ? `; thinking: ${agent.thinkingLevel}` : ''}${agent.id === ctx.agent.id ? '; this is you' : ''}${agent.description ? `; ${clip(String(agent.description).replace(/\s+/g, ' '), 200)}` : ''}`),
+      return [...list.map(agent => `- ${agent.displayName} — agentId: ${agent.id}; model: ${agent.provider && agent.modelId ? `${agent.provider}/${agent.modelId}` : 'none set'}${agent.thinkingLevel ? `; thinking: ${agent.thinkingLevel}` : ''}${agent.id === ctx.agent.id ? '; this is you' : ''}; memory entries: ${memoryCounts(teamId)[agent.id] ?? 0}${agent.description ? `; ${clip(String(agent.description).replace(/\s+/g, ' '), 200)}` : ''}`),
         ...listMachines(teamId).map(machine => `Machine: ${machine.name} — machineId: ${machine.id}; ${machine.isOnline ? 'online' : 'offline'}; ${machine.buildEnabled ? 'accepting tasks' : 'builds disabled'}; running: ${machine.running}`),
         'Only this computer can run tasks locally; machineId may pin its enrolled worker.'].join('\n');
     },
@@ -373,7 +404,72 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
         return `reopened to ${todoAction(todo.id, todo.phase === 'done' ? 'uncomplete' : 'reopen', publish, by).phase}`;
       });
     },
+
+    // ── Schedules (schedules.ts; the same functions as /api/schedules, acting for the local user) ──
+    schedules(p) {
+      const todo = p.todoId != null ? todoIn(reqString(p, 'todoId')) : undefined;
+      const list = listSchedules(teamId, todo?.id);
+      if (!list.length) return todo ? `${todoRef(todo)} has no schedule rules.` : 'This team has no schedule rules.';
+      return list.map(scheduleLine).join('\n');
+    },
+
+    schedule_todo(p) {
+      const todo = todoIn(reqString(p, 'todoId'));
+      const kind = reqString(p, 'kind');
+      const scheduleId = optString(p, 'scheduleId');
+      const existing = scheduleId ? listSchedules(teamId, todo.id).find(row => row.id === scheduleId) : undefined;
+      if (scheduleId && !existing) throw new Error(`No schedule rule ${scheduleId} on ${todoRef(todo)}; schedules lists them.`);
+      const tz = optString(p, 'tz', 100) ?? existing?.tz ?? userTz;
+      if (!validTimeZone(tz)) throw new RunError(400, 'invalid_timezone');
+      const body: Body = { kind, tz };
+      for (const key of ['minute', 'hour', 'weekday']) if (p[key] != null) body[key] = p[key];
+      if (kind === 'once') body.at = instant(reqString(p, 'at', 64), tz);
+      body.machineId = p.machineId === undefined ? existing?.machineId ?? null : optString(p, 'machineId', 200) ?? null;
+      const agentId = optString(p, 'agentId', 200);
+      body.agent = agentId ? agentFor(todo, { agentId, thinkingLevel: optString(p, 'thinkingLevel', 20) }) : existing?.agent ?? null;
+      const row = existing ? updateSchedule(existing.id, body, ctx.user.id, publish) : createSchedule({ ...body, todoId: todo.id }, ctx.user.id, publish);
+      return `${existing ? 'Updated' : 'Scheduled'} ${scheduleLine(row)}\nEach firing starts a fresh direct build that stops at review for the owner.`;
+    },
+
+    unschedule_todo(p) {
+      const todo = todoIn(reqString(p, 'todoId'));
+      const emit = ctx.emit ?? (() => {});
+      const scheduleId = optString(p, 'scheduleId');
+      if (!scheduleId) {
+        const removed = deleteTodoSchedules(todo.id, ctx.user.id, emit);
+        return removed ? `Removed ${removed} schedule rule${removed === 1 ? '' : 's'} from ${todoRef(todo)}.` : `${todoRef(todo)} had no schedule rules.`;
+      }
+      if (!listSchedules(teamId, todo.id).some(row => row.id === scheduleId)) throw new Error(`No schedule rule ${scheduleId} on ${todoRef(todo)}; schedules lists them.`);
+      deleteSchedule(scheduleId, ctx.user.id, emit);
+      return `Removed schedule rule ${scheduleId} from ${todoRef(todo)}.`;
+    },
   };
+
+  // The user's timezone: on the desktop the server runs on the user's own computer.
+  const userTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const wall = (at: number, tz: string) => new Intl.DateTimeFormat('sv-SE', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(at);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  function cadence(row: Row): string {
+    if (row.kind === 'hourly') return `hourly at minute ${pad(row.minute)}`;
+    if (row.kind === 'daily') return `daily at ${pad(row.hour)}:${pad(row.minute)}`;
+    if (row.kind === 'weekly') return `weekly on ${WEEKDAYS[row.weekday]} at ${pad(row.hour)}:${pad(row.minute)}`;
+    return `once at ${wall(row.at, row.tz)}`;
+  }
+  function scheduleLine(row: Row): string {
+    const todo = store().get<Row>('todos', row.todoId);
+    return `- rule ${row.id} on ${todo ? `${todoRef(todo)} ${todo.title}` : `deleted todo ${row.todoId}`}: ${cadence(row)} (${row.tz}); next run ${wall(row.nextRunAt, row.tz)}; `
+      + `last fired ${row.lastFiredAt ? `${wall(row.lastFiredAt, row.tz)} — ${row.lastOutcome ?? 'pending'}` : 'never'}; machine: ${row.machineId ?? 'automatic'}; agent: ${row.agent ? `${agentName(row.agent.agentId) ?? row.agent.agentId}${row.agent.thinkingLevel ? ` (${row.agent.thinkingLevel})` : ''}` : 'the todo\'s own'}`;
+  }
+  // ISO 8601 `at`: with Z/offset it is absolute; without, it is the wall clock in tz.
+  function instant(raw: string, tz: string): number {
+    const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(raw.trim());
+    if (!match) throw new Error('at must be an ISO 8601 timestamp such as 2026-11-01T20:00.');
+    const [, y, mo, d, h, mi, offset] = match;
+    const at = offset ? Date.parse(raw.trim().replace(' ', 'T')) : zonedTime(tz, +y, +mo, +d, +h, +mi);
+    if (!Number.isFinite(at)) throw new Error('at is not a valid time.');
+    return at;
+  }
 
   // The run's agent (DispatchItem.agent); undefined keeps the todo's own assignment.
   function agentFor(todo: Row, opts: Body): DispatchItem['agent'] {
@@ -446,12 +542,28 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
   }
 
   return {
-    prompt: `${CHIEF_PROMPT}\nYou run as the agent ${acting.name} (agentId: ${acting.id}); the user is ${ctx.user.displayName ?? 'the local user'}.`,
+    // Time awareness (llms-full.txt changelog "Chief: time awareness — timezone, current-time line").
+    prompt: `${CHIEF_PROMPT}\nYou run as the agent ${acting.name} (agentId: ${acting.id}); the user is ${ctx.user.displayName ?? 'the local user'}.\nThe user's timezone is ${userTz}; it is now ${wall(Date.now(), userTz)} there.`,
     defs: CHIEF_TOOL_DEFS,
     async onTool(name, raw) {
       const tool = Object.hasOwn(tools, name) ? tools[name] : undefined;
       if (!tool) throw new Error(`Unknown tool ${name}. This local build provides: ${CHIEF_TOOL_DEFS.map(def => def.name).join(', ')}.`);
       try { return await tool(params(raw)); } catch (error) { throw new Error(reason(error)); }
+    },
+  };
+}
+
+// AI review turns get the read-only `todos` and `conversation` remote tools so reviewers can read
+// linked todos and the build chat (llms-full.txt:4501); same handlers, team scope and results.
+const REVIEW_TOOL_NAMES = ['todos', 'conversation'];
+export function reviewToolset(ctx: ChiefContext): { defs: RemoteToolDef[]; handles: (name: string) => boolean; onTool: ToolHandler } {
+  const chief = chiefToolset(ctx);
+  return {
+    defs: CHIEF_TOOL_DEFS.filter(def => REVIEW_TOOL_NAMES.includes(def.name)),
+    handles: name => REVIEW_TOOL_NAMES.includes(name),
+    onTool: (name, raw) => {
+      if (!REVIEW_TOOL_NAMES.includes(name)) throw new Error(`Unknown tool ${name}.`);
+      return chief.onTool(name, raw);
     },
   };
 }

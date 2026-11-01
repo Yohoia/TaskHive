@@ -14,6 +14,8 @@ import { BUSY_PHASES, type Build, type Todo, type TodoPhase } from '../../../pac
 // index.ts:1962–2039: the Build fields the run UI reads beyond the board's narrow Build.
 export interface BuildDoc extends Build {
   usageByModel?: unknown[]
+  // The turns (BuildRun, index.ts:4010) the rewind points are derived from (packages/types restore.ts).
+  runs?: { id: string; phase: string; status: string; userMessageId?: string; createdAt: number }[]
 }
 
 // index.ts:2056 Document / 2050 ChangesSummary.
@@ -35,7 +37,7 @@ export interface DocumentDoc {
   headSha?: string
   baseSha?: string
 }
-export type DocVersion = Pick<DocumentDoc, 'id' | 'version' | 'createdAt' | 'changesSummary' | 'headSha'> & { submittedAt?: number }
+export type DocVersion = Pick<DocumentDoc, 'id' | 'version' | 'createdAt' | 'changesSummary' | 'headSha'> & { submittedAt?: number; restoreMessageId?: string }
 
 // index.ts:2735–2765 DiffFile / DiffResponse.
 export interface DiffFile { path: string; additions: number; deletions: number; patch: string; canExpand?: boolean; omitted?: 'too_large' | 'budget' }
@@ -100,6 +102,10 @@ export function cancelBuildStep(buildId: string, options: { runId?: string; disc
   return api(`/api/builds/${encodeURIComponent(buildId)}/steps${suffix ? `?${suffix}` : ''}`, { method: 'DELETE' });
 }
 
+// POST /api/conversations/:id/restore (web module 718 postRestore): rewinds the conversation, the
+// worktree and the session to before `toMessageId`. `restored: false` = only the conversation moved.
+export const restoreConversation = (buildId: string, toMessageId: string, documentId?: string) =>
+  api<{ ok: true; historyEpoch: number; restored: boolean; error?: string }>(`/api/conversations/${encodeURIComponent(buildId)}/restore`, { method: 'POST', body: { toMessageId, ...(documentId ? { documentId } : {}) } });
 export const mergeBuild = (buildId: string) => api<{ ok: true; merged: boolean; runId?: string }>(`/api/builds/${encodeURIComponent(buildId)}/merge`, { method: 'POST' });
 
 // triggerBuild: one Build per todo; "plan" plans first, "direct" builds at once, "reuse" keeps the

@@ -59,7 +59,9 @@ export function questionToolset(ctx: { teamId: string; conversationId: string; r
   };
   return { defs, onTool };
 }
-export function questionIds(runId: string): string[] { return store().list<Row>('documents').filter(d => d.kind === 'question' && d.runId === runId).map(d => d.id); }
+// Turn cards a reply must reference: questions and the Chief's confirm/input cards (cards.ts).
+const TURN_CARDS = ['question', 'confirm', 'input'];
+export function questionIds(runId: string): string[] { return store().list<Row>('documents').filter(d => TURN_CARDS.includes(d.kind) && d.runId === runId).map(d => d.id); }
 export interface PreparedAnswer { doc: Row; answer: QuestionAnswer[]; content: string }
 export function prepareQuestionAnswer(teamId: string, conversationId: string, value: unknown): PreparedAnswer {
   if (!obj(value) || typeof value.docId !== 'string') throw new RunError(400, 'invalid_question_answer');
@@ -83,7 +85,7 @@ export function commitQuestionAnswer(prepared: PreparedAnswer, runId: string): R
   return store().put('documents', { ...current, answer: prepared.answer, answeredAt: Date.now(), answerRunId: runId });
 }
 export function recoverQuestionRefs(): void {
-  for (const doc of store().list<Row>('documents').filter(d => d.kind === 'question')) {
+  for (const doc of store().list<Row>('documents').filter(d => TURN_CARDS.includes(d.kind) && d.questionScope)) {
     if (activeRunOf(doc.buildId)) continue;
     const parent = store().get<Row>(doc.questionScope === 'chief' ? 'threads' : 'builds', doc.buildId);
     if (!parent) continue;

@@ -262,6 +262,35 @@ app.on('browser-window-created', (_event, win) => {
       await choose('SQLite'); await choose('搜索'); await choose('导出'); await choose('其他', true); await type('数据保留多久？ · 其他', '90 天');
       await click('发送回答'); await shows('已回答'); await shows('Your answers are recorded. Waiting for your next request.');
 
+      // Stage 5: a Chief confirm card deletes only on the click; a secret input card keeps the value
+      // out of the conversation; the outcome continues the topic as the next step.
+      const cardStep = async (tool, args) => {
+        await request(`/api/teams/team-local/chief/threads/${questionThread.id}/steps`, 'POST', { content: `card fixture: ${tool} ${JSON.stringify(args)}` });
+        await until(async () => !(await request(`/api/conversations/${questionThread.id}/messages`)).activeRun, `Chief ${tool} parked`);
+      };
+      const doomed = await request('/api/projects/project-local/todos', 'POST', { title: 'e2e delete me', spec: '' });
+      await cardStep('delete_todos', { todoIds: [doomed.id] }); await shows(`删除 #${doomed.seqNum}？`);
+      await click('删除', { which: 'last' });
+      await until(async () => (await fetch(`${base}/api/todos/${doomed.id}`)).status === 404, 'confirmed delete');
+      await shows('已删除。'); await shows('Noted: 已删除任务"e2e delete me"。');
+      const secretValue = `e2e-${Date.now()}-value`;
+      await cardStep('set_secret', { name: 'E2E_TOKEN' }); await shows('添加 E2E_TOKEN');
+      await type('值', secretValue); await click('保存', { which: 'last' });
+      await until(async () => (await request('/api/teams/team-local/secrets')).some(s => s.name === 'E2E_TOKEN'), 'secret saved');
+      await shows('Noted: 已添加密钥 E2E_TOKEN。'); await shows('已添加。');
+      assert.ok(!(await text()).includes(secretValue), 'the value is not shown after saving');
+      assert.ok(!JSON.stringify(await request(`/api/conversations/${questionThread.id}/messages`)).includes(secretValue), 'the value never enters the conversation');
+
+      // Rewind from the answer bubble: the plan turn goes, the question card reopens and the answer
+      // returns to the composer.
+      await win.loadURL(`${base}/app/todo/${questionTodo.id}`); await shows('已回答');
+      await click('恢复到此处', { by: 'label' }); await shows('该消息之后的对话与 Agent 所做的改动都将被丢弃。');
+      await click('恢复', { which: 'last' });
+      await until(async () => { const b = await buildOf(questionTodo.id); return b.historyEpoch === 1 && b.planDocId === null && !b.pendingRestore; }, 'rewound to the question');
+      await shows('Agent 需要你的输入', 'question card reopened');
+      await until(() => js("[...document.querySelectorAll('textarea')].some(t=>t.value.includes('Q: 选择存储方式？'))"), 'answer back in the composer');
+      assert.equal((await request(`/api/documents/${questionDocId}`)).answeredAt, undefined);
+
       await win.loadURL(`${base}/app/resources/machines/${machine.id}`); await shows('接受新任务');
       await js("document.querySelector('[role=checkbox]').click()");
       await until(async () => !(await request(`/api/teams/team-local/machines/${machine.id}`)).buildEnabled, 'machine stops accepting new tasks');

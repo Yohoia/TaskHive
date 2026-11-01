@@ -2,7 +2,9 @@
 // ArtifactSwitcher, DocVersionSwitcher and ArtifactPanelToggle of module 1441: a header bar that
 // picks plan or changes and the version (newest first, "vA → vB" while comparing; comparing
 // plans goes through the changes diff with `against`), then the plan as Markdown, the changes
-// diff, a skeleton, or "document not found". Version restore is not offered yet.
+// diff, a skeleton, or "document not found". Each version with a restore point (module 1441
+// entry:175165, `restoreMessageId`) offers "Return to the … stage, keeping … v{n}"; the newest has
+// none until the conversation moves on, and versions are not restorable while a turn runs.
 import type { ReactNode } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 import { useChangesDiff, type DocVersion, type DocumentDoc } from '../../lib/builds';
@@ -41,9 +43,10 @@ export function ArtifactSwitcher({ kind, hasPlan, hasChanges, onChange }: {
   );
 }
 
-export function DocVersionSwitcher({ kind, versions, loading, currentId, onSelect, compareFromId, onCompare }: {
+export function DocVersionSwitcher({ kind, versions, loading, currentId, onSelect, compareFromId, onCompare, restore }: {
   kind: ArtifactKind; versions: DocVersion[]; loading: boolean; currentId: string | null;
   onSelect: (id: string) => void; compareFromId: string | null; onCompare: (id: string | null) => void;
+  restore?: { enabled: boolean; onRestore: (version: DocVersion) => void };
 }) {
   const { t, locale } = useT();
   const current = versions.find(row => row.id === currentId);
@@ -89,6 +92,7 @@ export function DocVersionSwitcher({ kind, versions, loading, currentId, onSelec
               { label: t('document.compare_with'), hint: from ? `v${from.version}` : undefined, section: 'compare', onPress: () => setTimeout(() => openCompare(at), 0) },
               ...(from ? [{ label: t('document.compare_off'), section: 'compare', onPress: () => onCompare(null) }] : []),
             ] : []),
+            ...(restore?.enabled ? versions.filter(row => row.restoreMessageId).map(row => ({ label: t(`chat.restore_${kind}_version` as TKey, { version: row.version }), section: 'restore', onPress: () => restore.onRestore(row) })) : []),
           ],
         });
       }}

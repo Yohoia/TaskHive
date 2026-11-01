@@ -1,8 +1,8 @@
 // New / edit schedule, after the original's ScheduleEditModal (web-beautified entry module 1075):
 // a new schedule picks a project, then one of your own tasks in it; then the recurrence, the agent
 // (default: follow the task) and, when there is a choice, the machine. Pickers open as sub-pages of
-// the dialog. Remove (edit only) asks first. Save sends the original body; the local server's
-// refusal (schedule_runner_not_connected) comes back as an error toast, nothing is faked.
+// the dialog. Remove (edit only) asks first. Save sends the original body; a refusal
+// (time_past, schedule_limit, agent_not_in_team …) comes back as an error toast.
 import { useEffect, useMemo, useState } from 'react';
 import { Pressable, Text, TextInput, View } from 'react-native';
 import { Button, ConfirmDialog, LoadingRow, Modal, Select } from '../ui';

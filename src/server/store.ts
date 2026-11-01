@@ -46,14 +46,17 @@ export class Store {
     const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
     return ['v1', iv.toString('base64'), cipher.getAuthTag().toString('base64'), ciphertext.toString('base64')].join(':');
   }
-  decrypt(value: string): string {
-    const [version, iv, tag, body] = value.split(':');
-    if (version !== 'v1' || !iv || !tag || body === undefined) throw new Error('Invalid encrypted secret');
-    const cipher = createDecipheriv('aes-256-gcm', this.key, Buffer.from(iv, 'base64'));
-    cipher.setAuthTag(Buffer.from(tag, 'base64'));
-    return Buffer.concat([cipher.update(Buffer.from(body, 'base64')), cipher.final()]).toString('utf8');
-  }
+  decrypt(value: string): string { return decryptWith(this.key, value); }
   close(): void { this.db.close(); }
+}
+
+// Also used by backup restore (backup.ts) to prove a staged secrets.key opens the staged secrets.
+export function decryptWith(key: Buffer, value: string): string {
+  const [version, iv, tag, body] = value.split(':');
+  if (version !== 'v1' || !iv || !tag || body === undefined) throw new Error('Invalid encrypted secret');
+  const cipher = createDecipheriv('aes-256-gcm', key, Buffer.from(iv, 'base64'));
+  cipher.setAuthTag(Buffer.from(tag, 'base64'));
+  return Buffer.concat([cipher.update(Buffer.from(body, 'base64')), cipher.final()]).toString('utf8');
 }
 
 declare global { var __taskhiveStore: Store | undefined; }

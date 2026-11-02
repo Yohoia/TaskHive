@@ -81,9 +81,13 @@ export function sidebarProjects<T extends { id: string }>(rows: T[], pinned: str
   return { visible, hidden: ordered.length - visible.length };
 }
 
-// Topics with unseen chief replies. The local server keeps no notifications yet and answers [].
+// Persisted unread Chief replies and watched-task notices.
 export const unreadThreadsStore = createStore<Set<string>>(new Set());
 export async function loadUnreadThreads(teamId: string): Promise<void> {
   const data = await api<{ unreadThreadIds: string[] }>(`/api/teams/${encodeURIComponent(teamId)}/notifications`).catch(() => null);
-  unreadThreadsStore.set(new Set(data?.unreadThreadIds ?? []));
+  if (teamsStore.get().teamId === teamId) unreadThreadsStore.set(new Set(data?.unreadThreadIds ?? []));
+}
+export async function markThreadRead(teamId: string, threadId: string): Promise<void> {
+  const data = await api<{ unreadThreadIds: string[] }>(`/api/teams/${encodeURIComponent(teamId)}/notifications`, { method: 'PATCH', body: { threadId } });
+  if (teamsStore.get().teamId === teamId) unreadThreadsStore.set(new Set(data.unreadThreadIds));
 }

@@ -1,13 +1,10 @@
-// AgentAvatar (original entry module 1083): what to draw comes from packages/core avatarSource —
-// an uploaded image, a generated face in the team's avatar style (seeded by the actor id, on its
-// plate colour), a person's initial, or the empty placeholder face. The original draws generated
-// faces with DiceBear; that renderer is not bundled locally, so a generated face shows its plate
-// colour with the actor's initial instead (the plate is the original's own loading state).
+// AgentAvatar uses the same DiceBear library and framing as original modules 1083/1084.
 import { Image, Text, View } from 'react-native';
-import Svg, { Circle, Line } from 'react-native-svg';
-import { avatarInitial, avatarSource, AVATAR_SIZE_PX, type AvatarActor, type AvatarSize } from '../../../../packages/core/src/avatar';
+import Svg, { Circle, Line, SvgXml } from 'react-native-svg';
+import { avatarSource, AVATAR_SIZE_PX, type AvatarActor, type AvatarSize } from '../../../../packages/core/src/avatar';
 import { useStore } from '../../lib/store';
 import { teamsStore } from '../../lib/stores';
+import { avatarXml } from '../../lib/avatars';
 
 export function AgentAvatar({ actor, size = 'md', px, styleOverride }: {
   actor: AvatarActor | null; size?: AvatarSize; px?: number; styleOverride?: string;
@@ -16,13 +13,13 @@ export function AgentAvatar({ actor, size = 'md', px, styleOverride }: {
   const teamStyle = teams.find(team => team.id === teamId)?.avatarStyle;
   const box = px ?? AVATAR_SIZE_PX[size];
   const source = avatarSource(actor, styleOverride, teamStyle);
-  const round = { width: box, height: box, borderRadius: box / 2 };
+  const round = { width: box, height: box, borderRadius: box / 2, overflow: 'hidden' as const };
 
   if (source.kind === 'image') return <Image source={{ uri: source.url }} style={round} resizeMode="cover" />;
   if (source.kind === 'generated') {
     return (
       <View style={[round, { backgroundColor: source.plate }]} className="items-center justify-center" accessibilityLabel={source.styleId}>
-        {actor ? <Text style={{ fontSize: Math.round(box * 0.4), color: '#27272a' }} className="font-semibold">{avatarInitial(actor)}</Text> : null}
+        <SvgXml xml={avatarXml(source.styleId, source.seed)} width={box} height={box} />
       </View>
     );
   }

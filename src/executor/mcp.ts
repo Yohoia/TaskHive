@@ -10,7 +10,7 @@
 import { dirname, join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { McpClient as Client, Tool } from '@earendil-works/pi-mcp';
+import type { McpClient as Client, McpTransport, Tool } from '@earendil-works/pi-mcp';
 import type { StepMcpServerCredential, StepMcpServerRef } from '../shared/executor';
 
 type PiMcp = typeof import('@earendil-works/pi-mcp');
@@ -25,7 +25,7 @@ function loadPiMcp(): Promise<PiMcp> {
   })());
 }
 
-const TIMEOUTS_MS = { mcpConnect: 15e3, mcpToolCall: 6e4 };
+const TIMEOUTS_MS = { mcpConnect: 15e3, mcpToolCall: 6e4, mcpCancelDrain: 1e3 };
 const TOOL_NAME_MAX = 64;
 const CLIENT_INFO = { name: 'taskhive-executor', version: '0.1.0' };
 // @modelcontextprotocol/sdk getDefaultEnvironment (the original's stdio base env): a stdio server
@@ -70,6 +70,34 @@ async function withTimeout<T>(p: Promise<T>, ms: number, label: string, signal?:
   }
 }
 
+// pi-mcp rejects an aborted call before its fire-and-forget cancellation send settles.
+// Closing the HTTP transport immediately aborts that send. Drain only cancellation messages
+// before closing, with a bound so an unresponsive server never holds shutdown indefinitely.
+function drainCancellationOnClose(transport: McpTransport): McpTransport {
+  const pending = new Set<Promise<void>>();
+  return {
+    start: () => transport.start(),
+    send(message) {
+      const sending = transport.send(message);
+      if ('method' in message && message.method === 'notifications/cancelled') {
+        pending.add(sending);
+        void sending.then(() => pending.delete(sending), () => pending.delete(sending));
+      }
+      return sending;
+    },
+    async close() {
+      try {
+        if (pending.size) await withTimeout(Promise.allSettled([...pending]), TIMEOUTS_MS.mcpCancelDrain, 'MCP cancellation');
+      } catch { /* teardown still closes an unreachable server */ }
+      await transport.close();
+    },
+    onMessage: listener => transport.onMessage(listener),
+    onError: listener => transport.onError(listener),
+    onClose: listener => transport.onClose(listener),
+    setProtocolVersion: version => transport.setProtocolVersion?.(version),
+  };
+}
+
 // `signal` is the local addition: a stop or shutdown during connect skips the remaining servers
 // instead of waiting out the 15 s connect timeout.
 export async function connectMcpServers(refs: StepMcpServerRef[], creds: StepMcpServerCredential[], signal?: AbortSignal): Promise<McpConnection[]> {
@@ -97,7 +125,7 @@ async function connectOne(ref: StepMcpServerRef, cred: StepMcpServerCredential['
           stderr: 'inherit',
         });
     client = new McpClient(CLIENT_INFO);
-    await withTimeout(client.connect(transport), TIMEOUTS_MS.mcpConnect, `${ref.slug} connect`, signal);
+    await withTimeout(client.connect(drainCancellationOnClose(transport)), TIMEOUTS_MS.mcpConnect, `${ref.slug} connect`, signal);
     return { ref, client };
   } catch (err) {
     void client?.close().catch(() => {});
@@ -106,14 +134,14 @@ async function connectOne(ref: StepMcpServerRef, cred: StepMcpServerCredential['
   }
 }
 
-export async function mcpToolDefinitions(conns: McpConnection[], takenNames: string[]) {
+export async function mcpToolDefinitions(conns: McpConnection[], takenNames: string[], signal?: AbortSignal) {
   const taken = new Set(takenNames);
   const lists = await Promise.all(conns.map(async conn => {
     try {
-      const tools = await withTimeout(conn.client.listTools(), TIMEOUTS_MS.mcpConnect, `${conn.ref.slug} listTools`);
+      const tools = await withTimeout(conn.client.listTools({ signal }), TIMEOUTS_MS.mcpConnect, `${conn.ref.slug} listTools`, signal);
       return tools.map(tool => makeMcpTool(conn, tool));
     } catch (err) {
-      console.warn(`[mcp] ${conn.ref.slug}: listTools failed — its tools are unavailable this turn: ${formatError(err)}`);
+      if (!signal?.aborted) console.warn(`[mcp] ${conn.ref.slug}: listTools failed — its tools are unavailable this turn: ${formatError(err)}`);
       return [];
     }
   }));

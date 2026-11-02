@@ -9,6 +9,7 @@ import { InfoList, InfoRow, Segmented } from './rows';
 import { LOCALES, LOCALE_LABELS, useT } from '../../lib/i18n';
 import { useTheme, type ThemeMode } from '../../theme/tokens';
 import { DataSettings } from './DataSettings';
+import { TaskQueueSettings } from './TaskQueueSettings';
 
 const THEMES: ThemeMode[] = ['light', 'dark'];
 
@@ -60,6 +61,7 @@ export function GeneralSettings() {
         ) : null}
       </View>
       {/* TaskHive-only: local data backup and restore, below the original's rows. */}
+      <TaskQueueSettings />
       <DataSettings />
     </View>
   );

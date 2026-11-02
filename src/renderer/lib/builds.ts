@@ -13,6 +13,7 @@ import { BUSY_PHASES, type Build, type Todo, type TodoPhase } from '../../../pac
 
 // index.ts:1962–2039: the Build fields the run UI reads beyond the board's narrow Build.
 export interface BuildDoc extends Build {
+  queue?: { id: string; kind: string; status: string; position: number; availableAt: number; reason: string | null; attempt: number } | null
   usageByModel?: unknown[]
   // The turns (BuildRun, index.ts:4010) the rewind points are derived from (packages/types restore.ts).
   runs?: { id: string; phase: string; status: string; userMessageId?: string; createdAt: number }[]
@@ -121,7 +122,7 @@ export async function triggerBuild(projectId: string, todoId: string, mode: Star
       assignment: options.assignment ?? undefined,
       withChecklist: options.withChecklist,
       machineId: options.machineId ?? undefined,
-      ...(reuse ? { reusePlan: true } : { withPlan: mode === 'plan' }),
+      ...(reuse ? { reusePlan: true, confirmReusedPlan: mode === 'reuse-run' } : { withPlan: mode === 'plan' }),
     },
   });
   return buildIds[0];
@@ -149,6 +150,7 @@ function attachBuildEvents(): void {
   buildEventsAttached = true;
   subscribeTeamEvents(event => {
     if (event.type === 'build' && event.doc) upsertBuild(event.doc as unknown as BuildDoc);
+    else if (event.type === 'task_queue') for (const [id, build] of Object.entries(buildsStore.get())) { if (build.queue) void refreshBuild(id).catch(() => {}); }
     else if (event.type === 'reconnect') for (const id of Object.keys(buildsStore.get())) void refreshBuild(id).catch(() => {});
   });
 }

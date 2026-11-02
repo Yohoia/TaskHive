@@ -1,3 +1,4 @@
+import { enqueueJob, queuedForBuild, queueSettings, startQueue, pumpQueue, kickQueue, queueNow, cancelQueued, transientModelError, RETRY_DELAYS_MS, type QueueJob } from './taskQueue';
 import { QUESTION_PROMPT, questionToolset, questionIds, prepareQuestionAnswer, commitQuestionAnswer, recoverQuestionRefs, type PreparedAnswer } from './questions';
 import { withQuestionRefs } from '../../packages/types/src/question';
 import { selectMachine } from './machines';
@@ -15,7 +16,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { getStore } from './store';
 import { activeRunOf, cancelConversationRun, capabilitiesFor, dispatch, emit, modelConfigFor, recordUsage, runsStopping, RunError, type ActiveRun } from './runs';
-import { adoptMergeCandidate, changesIdentity, commitCheckpoint, commitMergeAttempt, createDetachedWorkspace, createWorkspace, diffResponse, landBuild, MergeConflictError, prepareMergeAttempt, removeDetachedWorkspace, restoreCheckpoint, reusableMergeAttempt } from './workspace';
+import { adoptMergeCandidate, changesIdentity, commitCheckpoint, commitMergeAttempt, createDetachedWorkspace, createWorkspace, diffResponse, landBuild, MergeConflictError, prepareMergeAttempt, removeDetachedWorkspace, restoreCheckpoint, reusableMergeAttempt, workspaceAtCheckpoint } from './workspace';
 import {
   STEP_DEF, SUPERSEDED_BUILD_ERROR, UNBUILDABLE_TODO_PHASES, buildUserMessageId, isBuildSuperseded, noteTrackForPhase, parseCommitMessageTag,
   isReviewStep, parseMergeOutput, parsePlanOutput, planMessageContent, restPhaseOf, revisionSideForPhase, stripCommitMessageTags, trackOf, type ProducingStepKind, type ReviewStepKind, type SystemMessagePayload,
@@ -74,7 +75,7 @@ function historyEntry(build: Row): Row {
     return next;
   }, null);
   return { id: build.id, createdAt: build.createdAt, withPlan: build.withPlan, planDocId: build.planDocId ?? null, prUrl: build.prUrl ?? null, errorMessage: build.errorMessage ?? null,
-    ...(usage ? { usage } : {}), ...(done.length ? { durationMs: done.reduce((n: number, run: Row) => n + (run.durationMs ?? 0), 0), outcome: done.at(-1).status } : {}) };
+    ...(usage ? { usage } : {}), ...(!build.runs?.length && build.queueCancelledAt ? { outcome: 'cancelled' } : {}), ...(done.length ? { durationMs: done.reduce((n: number, run: Row) => n + (run.durationMs ?? 0), 0), outcome: done.at(-1).status } : {}) };
 }
 // setTodoPhase's bookkeeping (Todo fields, index.ts:1817): phaseAt on a real transition, lastRunAt
 // into queued/planning/building, hasPlan/hasChanges/hasChecklist from the latest build.
@@ -119,7 +120,9 @@ export async function startBuilds(project: Row, body: Body, publish: Publish, by
   if (body.withChecklist === true) throw new RunError(501, 'checklist_not_connected');
   // A takeover frees the superseded build's slot, so it does not count against capacity.
   const replaced = options.takeover && ids.length === 1 ? store().get<Row>('todos', ids[0])?.latestBuildId : undefined;
-  const machineId = selectMachine(project.teamId, body.machineId, replaced, new Set(ids).size);
+  const machineId = selectMachine(project.teamId, body.machineId, replaced, new Set(ids).size, options.triggerSource !== 'schedule');
+  const maxRetries = body.retryPolicy?.maxRetries ?? queueSettings().maxRetries;
+  if (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 3 || (body.retryPolicy && (typeof body.retryPolicy !== 'object' || Array.isArray(body.retryPolicy) || Object.keys(body.retryPolicy).some(key => key !== 'maxRetries')))) throw new RunError(400, 'invalid_retry_policy');
   const reusePlan = body.reusePlan === true;
   const withPlan = reusePlan || body.withPlan !== false;
   if (!project.localPath) throw new RunError(409, 'repository_not_bound');
@@ -151,20 +154,22 @@ export async function startBuilds(project: Row, body: Body, publish: Publish, by
       id: `build-${crypto.randomUUID()}`, todoId: todo.id, teamId: todo.teamId, projectId: todo.projectId,
       withPlan, withChecklist: false, prevPhase: todo.phase, triggerSource: options.triggerSource ?? (by ? 'chief' : 'user'), pinnedMachineId: body.machineId ?? null, machineId,
       planDocId: null, changesDocId: null, errorMessage: null, createdAt: now, prUrl: null, merged: false, diffHash: null,
-      checkpointError: null, pendingRestore: null, historyEpoch: 0, runs: [], title: todo.title, spec: todo.spec ?? '', v: 1,
+      checkpointError: null, pendingRestore: null, historyEpoch: 0, retryPolicy: { maxRetries }, runs: [], title: todo.title, spec: todo.spec ?? '', v: 1,
     });
+    enqueueJob({ buildId: build.id, teamId: todo.teamId, kind: 'prepare', availableAt: queueNow(), expectedRuns: 0, restPhase: 'todo', payload: { withPlan, reused: plans.get(todo.id), confirmReusedPlan: reusePlan && body.confirmReusedPlan === true } });
     return { build, todo: saveTodo(todo, { phase: 'queued', latestBuildId: build.id, prevPhase: null, ...(body.assignment ? { assignment: body.assignment } : {}) }) };
   }));
   // The superseded build's turn is stopped with no canceller (index.ts:3968); its finish() no
   // longer moves the todo, which already points at the new build.
-  for (const buildId of superseded) if (activeRunOf(buildId)) cancelConversationRun(buildId);
+  for (const buildId of superseded) { cancelQueued(buildId); if (activeRunOf(buildId)) cancelConversationRun(buildId); }
   for (const { todo, build } of reserved) publishBoth(publish, todo, build);
-  for (const { build } of reserved) await prepare(build.id, withPlan, plans.get(build.todoId), publish);
+  if (!globalThis.__taskhiveTaskQueue || globalThis.__taskhiveTaskQueue.stopped || globalThis.__taskhiveTaskQueue.dataDir !== store().dataDir) initializeTaskQueue(publish);
+  await pumpQueue();
   return { buildIds: reserved.map(({ build }) => build.id) };
 }
 
-// queued → the first turn. Worktree creation is awaited (it is local and short) so a client that
-// confirms right after a reuse-plan start finds the confirm gate (module 1163, "reuse-run").
+// Dispatch queued preparation into its first turn or the reused-plan confirmation gate.
+// The explicit reuse-and-run request is retained on the job until preparation succeeds.
 async function prepare(buildId: string, withPlan: boolean, reused: Row | undefined, publish: Publish): Promise<void> {
   const fail = (errorMessage: string) => {
     const result = store().transaction(() => {
@@ -178,12 +183,14 @@ async function prepare(buildId: string, withPlan: boolean, reused: Row | undefin
   let workspace;
   try {
     const build = get('builds', buildId); const project = get('projects', build.projectId);
+    selectMachine(build.teamId, build.pinnedMachineId, build.id);
     workspace = await createWorkspace(store().dataDir, buildId, project.localPath, project.defaultBranch);
   } catch (error) { fail(error instanceof Error ? error.message : 'workspace_failed'); return; }
+  if (globalThis.__taskhiveTaskQueue?.stopped) return;
   const ready = store().transaction(() => {
     const build = store().get<Row>('builds', buildId); const todo = build && store().get<Row>('todos', build.todoId);
     // A reset/close while Git ran leaves the worktree on disk and starts nothing.
-    if (!build || !todo || todo.latestBuildId !== buildId || todo.phase !== 'queued') return null;
+    if (!build || !todo || todo.latestBuildId !== buildId || todo.phase !== 'queued' || !queuedForBuild(buildId)) return null;
     let next = put('builds', build, workspace);
     if (!reused) return { build: next, todo };
     const doc = store().put('documents', { id: `doc-${crypto.randomUUID()}`, buildId, todoId: todo.id, teamId: todo.teamId, kind: 'plan', content: reused.content, version: 1, createdAt: Date.now(), ...(reused.agentId ? { agentId: reused.agentId } : {}) });
@@ -202,7 +209,7 @@ async function prepare(buildId: string, withPlan: boolean, reused: Row | undefin
 // ── Turns ──────────────────────────────────────────────────────────────────────────────────────
 const PLAN_APPEND = 'You are planning a local coding task. Inspect the repository with read-only tools. Write the concrete Markdown implementation plan, including verification steps, inside one <plan>…</plan> block; text outside the block is your chat reply. When you only answer a question without revising the plan, leave the block out. Do not change files. Answer in the language of the task.';
 const IMPLEMENT_APPEND = 'Implement the user-confirmed task in the current isolated worktree. Use read, edit, write and bash as needed, verify the changes, and report actual results and limitations. Keep all file changes inside this worktree. Do not push, merge, switch branches or modify other worktrees. Your changes are committed for you when the turn ends; you may end the reply with <commit_message>type: subject</commit_message> (Conventional Commits) to name that commit. Answer in the language of the task.';
-type Anchor = ({ userText: string; userMessageId: string; origin?: string } | { system: SystemMessagePayload }) & { triggerBy?: 'chief' | 'schedule'; question?: PreparedAnswer };
+type Anchor = ({ userText: string; userMessageId: string; origin?: string } | { system: SystemMessagePayload }) & { triggerBy?: 'chief' | 'schedule'; question?: PreparedAnswer; autoRetryAttempt?: number; retryRootId?: string };
 
 // The acting agent's grants for a turn in a repository checkout (runs.ts capabilitiesFor). Secrets
 // reach only a step that has bash; their names join the appended platform guidance, as the
@@ -229,7 +236,7 @@ function launch(buildId: string, kind: ProducingStepKind, prompt: string, anchor
   const userMessageId = 'userText' in anchor ? anchor.userMessageId : undefined;
   // BuildRun (index.ts:4010) plus local startSha (discard target) and prompt (retry input).
   const turn = { id: runId, machineId, buildId, ...(userMessageId ? { userMessageId } : {}), runType: 'producing', agentId: agent.id, agent: metadata, status: 'running',
-    createdAt: now, startedAt: now, phase: kind, startSha: build.headSha ?? build.baseSha, prompt, teamId: todo.teamId, triggerSource: build.triggerSource };
+    createdAt: now, startedAt: now, phase: kind, autoRetryAttempt: anchor.autoRetryAttempt ?? 0, retryRootId: anchor.retryRootId ?? runId, startSha: build.headSha ?? build.baseSha, prompt, teamId: todo.teamId, triggerSource: build.triggerSource };
   let notice: Row | undefined;
   const { todo: updatedTodo, build: updatedBuild } = store().transaction(() => {
     if (anchor.question) commitQuestionAnswer(anchor.question, runId);
@@ -247,7 +254,7 @@ function launch(buildId: string, kind: ProducingStepKind, prompt: string, anchor
   const step: ExecutorStep = {
     stepId: runId, conversationId: buildId, cwd: build.worktreePath,
     agentDir: join(store().dataDir, 'pi'), sessionDir: join(store().dataDir, 'pi', 'sessions', buildId, track),
-    persistent: true, prompt,
+    persistent: true, durableRetry: true, prompt,
     ...(agent.description ? { systemPrompt: `You are ${agent.displayName}.\n${agent.description}` } : {}),
     remoteTools: [...questions.defs, ...memory.defs],
     ...withCapabilities(todo.teamId, agent, todo.projectId, build.worktreePath,
@@ -275,7 +282,6 @@ function startReview(build: Row, todo: Row, body: Body, publish: Publish, by?: A
   const docKey = track === 'plan' ? 'planDocId' : 'changesDocId';
   if (!build[docKey]) throw new RunError(409, track === 'plan' ? 'plan_not_ready' : 'nothing_to_review');
   assertViewed(body, docKey, build);
-  const machineId = selectMachine(todo.teamId, body.machineId ?? build.pinnedMachineId, build.id);
   if (typeof body.agentId !== 'string' || !body.agentId) throw new RunError(400, 'invalid_agent');
   const reviewer = get('agents', body.agentId);
   if (reviewer.teamId !== todo.teamId) throw new RunError(404, 'agent_not_found');
@@ -284,6 +290,7 @@ function startReview(build: Row, todo: Row, body: Body, publish: Publish, by?: A
   const model = modelConfigFor(todo.teamId, { ...reviewer, ...(body.thinkingLevel !== undefined ? { thinkingLevel: body.thinkingLevel } : {}) });
   // Refuse an unusable producer before starting a review that could not deliver its revision.
   modelConfigFor(todo.teamId, agentFor(todo, track === 'plan' ? 'plan' : 'build'));
+  const machineId = selectMachine(todo.teamId, body.machineId ?? build.pinnedMachineId, build.id);
   const doc = get('documents', build[docKey]);
   const kind: ReviewStepKind = track === 'plan' ? 'plan_review' : 'implement_review';
   const runId = `run-${crypto.randomUUID()}`;
@@ -437,6 +444,17 @@ async function finish(buildId: string, run: ActiveRun, kind: ProducingStepKind, 
   publishBoth(publish, updated.todo, updated.build);
   if (error) emit(buildId, { type: 'failed', messageId: run.id, error, durationMs: result.durationMs });
   else emit(buildId, { type: 'state', messageId: run.id, durationMs: result.durationMs, ...(stopReason ? { stopReason } : {}), ...(cancelled && run.cancelledBy ? { cancelledBy: run.cancelledBy } : {}) });
+  if (error && !cancelled && updated.todo && result.retrySafe === true && transientModelError(error)
+    && !checkpoint?.error && (!checkpoint?.sha || checkpoint.sha === turn?.startSha)
+    && !questionIds(run.id).length && !store().list<Row>('steers').some(entry => entry.runId === run.id && entry.status === 'delivered')) {
+    const attempt = Number(turn?.autoRetryAttempt ?? 0) + 1;
+    if (attempt <= Number(updated.build.retryPolicy?.maxRetries ?? 0)) {
+      enqueueJob({ buildId, teamId: updated.build.teamId, kind: 'retry', availableAt: queueNow() + RETRY_DELAYS_MS[attempt - 1], expectedRuns: updated.build.runs.length,
+        restPhase: 'failed', payload: { failedRunId: run.id, attempt, retryRootId: turn?.retryRootId ?? run.id } });
+      publishBoth(publish, saveTodo(get('todos', updated.build.todoId), { phase: 'queued' }), updated.build); kickQueue();
+    }
+  }
+
 }
 
 // A message that reaches the server just after the worker sealed its turn becomes a normal
@@ -454,7 +472,21 @@ export function resumeSteer(buildId: string, body: Body, publish: Publish): { ok
 }
 
 // ── POST /api/builds/:b/steps (module 1164; actions at entry:137440, 169665, 208824, 210244, 210699) ──
-export function postBuildStep(buildId: string, body: Body, publish: Publish, by?: ActingAgent): { ok: true; runId: string } {
+export function postBuildStep(buildId: string, body: Body, publish: Publish, by?: ActingAgent): { ok: true; runId: string; queued?: boolean } {
+  if (queuedForBuild(buildId)) throw new RunError(409, 'run_active');
+  try { return postBuildStepNow(buildId, body, publish, by); }
+  catch (error) {
+    if (!(error instanceof RunError) || error.message !== 'machine_at_capacity') throw error;
+    const { build, todo } = liveBuild(buildId);
+    const job = enqueueJob({ buildId, teamId: build.teamId, kind: 'step', availableAt: queueNow(), expectedRuns: build.runs.length, restPhase: todo.phase,
+      payload: { body: Object.fromEntries(Object.entries(body).filter(([key]) => ['action', 'side', 'feedback', 'clientMessageId', 'origin', 'planDocId', 'changesDocId', 'agentId', 'note', 'thinkingLevel', 'machineId', 'questionAnswer'].includes(key))), by, planDocId: build.planDocId, changesDocId: build.changesDocId, historyEpoch: build.historyEpoch } });
+    publishBoth(publish, saveTodo(todo, { phase: 'queued' }), build);
+    if (!globalThis.__taskhiveTaskQueue || globalThis.__taskhiveTaskQueue.stopped || globalThis.__taskhiveTaskQueue.dataDir !== store().dataDir) initializeTaskQueue(publish);
+    kickQueue();
+    return { ok: true, runId: job.id, queued: true };
+  }
+}
+function postBuildStepNow(buildId: string, body: Body, publish: Publish, by?: ActingAgent): { ok: true; runId: string } {
   const { build, todo } = liveBuild(buildId);
   const action = body.action;
   if (activeRunOf(build.id) || merging().has(build.id)) throw new RunError(409, 'run_active');
@@ -506,7 +538,15 @@ export function postBuildStep(buildId: string, body: Body, publish: Publish, by?
 // DELETE /api/builds/:b/steps[?runId=&discard=1] (entry:137894). Returns at once; the turn ends
 // through the executor's abort and settles in finish() (discard resets the worktree there).
 export function cancelBuildStep(buildId: string, runId: string | null, discard: boolean, by?: ActingAgent, publish?: Publish): { ok: true } {
-  const { build } = liveBuild(buildId);
+  const { build, todo } = liveBuild(buildId);
+  const queued = queuedForBuild(buildId);
+  if (queued) {
+    if (runId && runId !== queued.id) throw new RunError(409, 'run_view_outdated');
+    cancelQueued(buildId);
+    const cancelled = queued.kind === 'prepare' ? put('builds', build, { queueCancelledAt: Date.now() }) : build;
+    publishBoth(publish ?? (() => {}), saveTodo(todo, { phase: queued.kind === 'prepare' ? 'todo' : queued.restPhase }), cancelled);
+    return { ok: true };
+  }
   const run = activeRunOf(build.id);
   if (!run) throw new RunError(409, 'no_active_run');
   if (runId && run.id !== runId) throw new RunError(409, 'run_view_outdated');
@@ -703,6 +743,7 @@ export function todoAction(todoId: string, action: string, publish: Publish, by?
     if (build && activeRunOf(build.id)) { const run = activeRunOf(build.id)!; run.cancelledBy = actor(); cancelConversationRun(build.id); }
     next = store().transaction(() => {
       for (const row of buildsOf(todo.id)) {
+        for (const job of store().list<QueueJob>('task-queue').filter(job => job.buildId === row.id)) store().delete('task-queue', job.id);
         for (const steer of store().list<Row>('steers').filter(item => item.conversationId === row.id)) store().delete('steers', steer.id);
         for (const message of store().list<Row>('messages').filter(m => m.conversationId === row.id)) store().delete('messages', message.id);
         for (const doc of store().list<Row>('documents').filter(d => d.buildId === row.id)) store().delete('documents', doc.id);
@@ -786,4 +827,56 @@ export async function recoverWorkspaceDiffs(): Promise<void> {
     });
   }
   recoverQuestionRefs();
+}
+
+
+// One dispatch owner per local server/data directory, shared with the Next API module graph.
+// Waiting jobs never reserve a worker. A claimed preparation reserves exactly one build slot.
+export function initializeTaskQueue(publish: Publish, options: { now?: () => number; timers?: boolean; canRun?: () => boolean } = {}): void {
+  startQueue({ ...options, canRun: options.canRun ?? (() => true),
+    admit: job => {
+      const build = get('builds', job.buildId);
+      selectMachine(build.teamId, job.payload.body?.machineId ?? build.pinnedMachineId, build.id);
+    },
+    changed: job => {
+      publish(job.teamId, 'task_queue', { id: job.id, buildId: job.buildId, status: job.status });
+      const build = store().get<Row>('builds', job.buildId);
+      if (build) { const next = put('builds', build, {}); publishBoth(publish, store().get<Row>('todos', build.todoId), next); }
+    },
+    failed: (job, error) => {
+      const build = store().get<Row>('builds', job.buildId); const todo = build && store().get<Row>('todos', build.todoId);
+      if (build && todo?.latestBuildId === build.id && todo.phase === 'queued') {
+        const failed = put('builds', build, { errorMessage: error });
+        publishBoth(publish, saveTodo(todo, { phase: 'failed' }), failed);
+      }
+    },
+    execute: async job => {
+      const { build, todo } = liveBuild(job.buildId);
+      if (build.runs.length !== job.expectedRuns || todo.phase !== 'queued' || build.pendingRestore) throw new RunError(409, 'run_view_outdated');
+      selectMachine(build.teamId, job.payload.body?.machineId ?? build.pinnedMachineId, build.id);
+      if (job.kind === 'prepare') {
+        await prepare(build.id, job.payload.withPlan, job.payload.reused, publish);
+        if (job.payload.confirmReusedPlan && queuedForBuild(build.id)?.id === job.id && get('todos', build.todoId).phase === 'confirm') postBuildStepNow(build.id, { action: 'confirm' }, publish);
+        if (get('todos', build.todoId).phase === 'failed') throw new RunError(409, get('builds', build.id).errorMessage ?? 'workspace_failed');
+        return;
+      }
+      if (job.kind === 'step' && (build.historyEpoch !== job.payload.historyEpoch || build.planDocId !== job.payload.planDocId || build.changesDocId !== job.payload.changesDocId)) throw new RunError(409, 'run_view_outdated');
+      if (job.kind === 'retry') {
+        if (!await workspaceAtCheckpoint(build.worktreePath, build.headSha)) throw new RunError(409, 'retry_workspace_changed');
+        if (globalThis.__taskhiveTaskQueue?.stopped || queuedForBuild(build.id)?.id !== job.id || get('todos', build.todoId).phase !== 'queued') return;
+      }
+      // Restore the parked gate only inside the dispatch call, after admission. A plan confirmation
+      // in the queue is already an explicit user request bound to this exact plan document.
+      const parked = saveTodo(todo, { phase: job.restPhase });
+      try {
+        if (job.kind === 'retry') {
+          const last = build.runs.at(-1);
+          if (last?.id !== job.payload.failedRunId || last.status !== 'failed' || isReviewStep(last.phase) || last.phase === 'merge') throw new RunError(409, 'run_view_outdated');
+          launch(build.id, last.phase, last.prompt, { system: { kind: 'turn_retried' }, autoRetryAttempt: job.payload.attempt, retryRootId: job.payload.retryRootId }, publish);
+        } else postBuildStepNow(build.id, job.payload.body, publish, job.payload.by);
+      } catch (error) {
+        saveTodo(parked, { phase: 'queued' }); throw error;
+      }
+    },
+  });
 }

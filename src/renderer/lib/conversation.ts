@@ -39,6 +39,7 @@ export function useConversation(teamId: string | null, threadId: string | null, 
   onTurnEnd.current = options.onTurnEnd;
   const [live, setLive] = useState<LiveTurn | null>(null);
   const [chips, setChips] = useState<ChipRefs>(EMPTY_CHIPS);
+  const [restoreMessageIds, setRestoreMessageIds] = useState<string[]>([]);
   const [steerPending, setSteerPending] = useState<SteerPending[]>([]);
   const liveRef = useRef<LiveTurn | null>(null);
   const update = (next: LiveTurn | null) => { liveRef.current = next; setLive(next); };
@@ -47,6 +48,7 @@ export function useConversation(teamId: string | null, threadId: string | null, 
     const data = await api<MessagesResponse & { activeRun: ActiveRunWire | null }>(`/api/conversations/${encodeURIComponent(id)}/messages`).catch(() => null);
     if (!data) return;
     setMessages(data.messages);
+    setRestoreMessageIds(data.restoreMessageIds ?? []);
     setChips(data.chips ?? EMPTY_CHIPS);
     setSteerPending((data.steerPending ?? []).filter((row): row is SteerPending => row.status === 'queued' || row.status === 'held'));
     const run = data.activeRun;
@@ -66,11 +68,12 @@ export function useConversation(teamId: string | null, threadId: string | null, 
       if (event.type === 'reconnect') { void reload(threadId); return; }
       const current = liveRef.current;
       switch (event.type) {
+        case 'resync': { void reload(threadId); break; }
         case 'step_start': {
           const userId = event.userMessageId as string | undefined;
           if (userId && typeof event.userText === 'string') {
             setMessages(rows => (rows && !rows.some(row => row.id === userId)
-              ? [...rows, { id: userId, role: 'user', content: event.userText as string, createdAt: Number(event.userCreatedAt ?? Date.now()) }]
+              ? [...rows, { id: userId, role: 'user', content: event.userText as string, automatic: event.automatic === true, createdAt: Number(event.userCreatedAt ?? Date.now()) }]
               : rows));
           }
           update({ id: String(event.assistantMessageId), text: '', blocks: [], tool: null, stage: null, retry: null, createdAt: Number(event.assistantCreatedAt ?? Date.now()), phase: event.messagePhase as string | undefined, agent: event.agent as ChatMessage['agent'] });
@@ -122,6 +125,9 @@ export function useConversation(teamId: string | null, threadId: string | null, 
           setSteerPending(rows => rows.filter(item => item.messageId !== String(event.messageId ?? '')));
           break;
         case 'state':
+        case 'history_restored':
+          void reload(threadId);
+          break;
         case 'failed':
           void reload(threadId);
           onTurnEnd.current?.();
@@ -181,5 +187,5 @@ export function useConversation(teamId: string | null, threadId: string | null, 
   }, [threadId]);
   const refetch = useCallback(async () => { if (threadId) await reload(threadId); }, [threadId, reload]);
 
-  return { messages, chips, live, steerPending, send, sendSteer, retractSteer, stop, submit, setMessages, reload: refetch };
+  return { messages, chips, live, steerPending, restoreMessageIds, send, sendSteer, retractSteer, stop, submit, setMessages, reload: refetch };
 }

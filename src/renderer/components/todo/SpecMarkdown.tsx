@@ -1,155 +1,85 @@
-// Spec rendering for the todo detail page. The original renders specs with its ContentMarkdown
-// (entry module 1311, built on react-native-marked + marked), which this renderer does not ship;
-// this is a small block/inline subset — headings, lists, task items, quotes, fenced code, rules,
-// bold/italic/code/links — whose task checkboxes are counted exactly like the original's
-// findTaskMarkers (lib/todos.ts), so toggling item n rewrites marker n of the source. Chip markers
-// (`[label](todo:|project:|doc:id)`) render as RefChip, attachment markers as AttachmentChip, after a backtick-wrapped marker is unwrapped
-// like the original's normalizeContentMarkdown (index.ts:3453).
-import { Fragment, type ReactNode } from 'react';
-import { Linking, Pressable, Text, View } from 'react-native';
+// Uses the original renderer libraries: react-native-marked + marked (entry module 1311).
+// The original exact package versions were not recovered; local versions are pinned in package.json.
+// Only app-specific task sentinels, reference chips, attachment links and safe navigation extend
+// the library renderer; GFM parsing, nested lists, tables and inline formatting stay in the library.
+import { useMemo, type ReactNode } from 'react';
+import { Linking, Pressable, Text, View, type ImageStyle, type TextStyle } from 'react-native';
+import { Renderer, useMarkdown, type MarkedStyles } from 'react-native-marked';
 import { Icon } from '../icons';
 import { AttachmentChip } from '../attachments/Attachments';
 import { unwrapCodeWrappedMarkers } from '../../../../packages/types/src/markers';
 import { CHIP_SCHEMES, RefChip } from './RefChip';
+import { markTaskItems } from '../../lib/todos';
+import { useTokens, useTheme } from '../../theme/tokens';
 
-type Block =
-  | { kind: 'heading'; level: number; text: string }
-  | { kind: 'code'; text: string }
-  | { kind: 'rule' }
-  | { kind: 'quote'; text: string }
-  | { kind: 'item'; marker: string; depth: number; text: string; task: { index: number; checked: boolean } | null }
-  | { kind: 'para'; text: string };
-
-const FENCE_OPEN = /^[ \t]*(`{3,}|~{3,})/;
-const HEADING = /^[ \t]{0,3}(#{1,6})[ \t]+(.*?)[ \t#]*$/;
-const RULE = /^[ \t]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
-const ITEM = /^([ \t]*)((?:>[ \t]*)*)([-*+]|\d{1,9}[.)])[ \t]+(.*)$/;
-const TASK = /^\[([ xX])\](?=[ \t\r]|$)[ \t]?/;
-const QUOTE = /^[ \t]*>[ \t]?(.*)$/;
-
-function parse(source: string): Block[] {
-  const blocks: Block[] = [];
-  let para: string[] = [];
-  let fence: { close: RegExp; lines: string[] } | null = null;
-  let taskIndex = 0;
-  const flush = () => {
-    if (para.length) blocks.push({ kind: 'para', text: para.join('\n') });
-    para = [];
-  };
-  for (const line of source.split('\n')) {
-    if (fence) {
-      if (fence.close.test(line)) { blocks.push({ kind: 'code', text: fence.lines.join('\n') }); fence = null; }
-      else fence.lines.push(line);
-      continue;
-    }
-    const open = FENCE_OPEN.exec(line)?.[1];
-    if (open) {
-      flush();
-      fence = { close: new RegExp(`^[ \\t]*${open[0]}{${open.length},}[ \\t\\r]*$`), lines: [] };
-      continue;
-    }
-    if (!line.trim()) { flush(); continue; }
-    const heading = HEADING.exec(line);
-    if (heading) { flush(); blocks.push({ kind: 'heading', level: heading[1].length, text: heading[2] }); continue; }
-    if (RULE.test(line)) { flush(); blocks.push({ kind: 'rule' }); continue; }
-    const item = ITEM.exec(line);
-    if (item) {
-      flush();
-      const task = TASK.exec(item[4]);
-      blocks.push({
-        kind: 'item',
-        marker: /\d/.test(item[3]) ? item[3] : '•',
-        depth: Math.floor(item[1].replace(/\t/g, '  ').length / 2),
-        text: task ? item[4].slice(task[0].length) : item[4],
-        task: task ? { index: taskIndex++, checked: task[1] !== ' ' } : null,
-      });
-      continue;
-    }
-    const quote = QUOTE.exec(line);
-    if (quote) { flush(); blocks.push({ kind: 'quote', text: quote[1] }); continue; }
-    para.push(line);
+class ContentRenderer extends Renderer {
+  constructor(private toggle?: (index: number, checked: boolean) => void) { super(); }
+  codespan(text: string, styles?: TextStyle): ReactNode {
+    const task = /^\ue001([x-])(\d+)$/.exec(text);
+    if (!task) return super.codespan(text, styles);
+    const checked = task[1] === 'x';
+    return <Pressable key={this.getKey()} accessibilityRole="checkbox" accessibilityState={{ checked, disabled: !this.toggle }} aria-checked={checked}
+      disabled={!this.toggle} onPress={() => this.toggle?.(Number(task[2]), !checked)}
+      className={`h-4 w-4 items-center justify-center rounded border ${checked ? 'border-accent bg-accent' : 'border-line-strong bg-surface-inset'}`}>
+      {checked ? <Icon name="check" size={11} color="#ffffff" /> : null}
+    </Pressable>;
   }
-  if (fence) blocks.push({ kind: 'code', text: fence.lines.join('\n') });
-  flush();
-  return blocks;
+  link(children: string | ReactNode[], href: string, styles?: TextStyle, title?: string): ReactNode {
+    if (href.startsWith('attachment:')) return <AttachmentChip key={this.getKey()} token={href.slice(11)} name={typeof children === 'string' ? children : title ?? ''} />;
+    const chip = /^([a-z]+):([A-Za-z0-9_-]+)$/.exec(href);
+    if (chip && CHIP_SCHEMES.has(chip[1])) return <RefChip key={this.getKey()} scheme={chip[1]} id={chip[2]} label={typeof children === 'string' ? children : title ?? ''} />;
+    const safe = /^(https?:|mailto:)/i.test(href);
+    return <Text key={this.getKey()} accessibilityRole={safe ? 'link' : undefined} style={styles}
+      onPress={safe ? () => void Linking.openURL(href) : undefined}>{children}</Text>;
+  }
+  image(uri: string, alt?: string, style?: ImageStyle, title?: string): ReactNode {
+    if (uri.startsWith('attachment:')) return <AttachmentChip key={this.getKey()} token={uri.slice(11)} name={alt ?? ''} />;
+    // Same-origin images and image data URLs can render; remote images are blocked by the desktop
+    // network policy and should not silently leak conversation contents to external image hosts.
+    if (/^(data:image\/(png|jpeg|gif|webp);|\/(?!\/))/.test(uri)) return super.image(uri, alt, style, title);
+    return <Text key={this.getKey()} style={{ fontSize: 13 }}>{alt ?? title ?? uri}</Text>;
+  }
+  linkImage(href: string, imageUrl: string, alt?: string, style?: ImageStyle, title?: string): ReactNode {
+    const safe = /^(https?:|mailto:)/i.test(href);
+    return <Pressable key={this.getKey()} accessibilityRole={safe ? 'link' : undefined} disabled={!safe}
+      onPress={safe ? () => void Linking.openURL(href) : undefined}>{this.image(imageUrl, alt, style, title)}</Pressable>;
+  }
+  // The library's default table sizes itself to the entire window; conversations live in a
+  // narrower column. Keep marked's parsed cells and render them within that column.
+  table(header: ReactNode[][], rows: ReactNode[][][]): ReactNode {
+    return <View key={this.getKey()} className="my-2 overflow-hidden rounded border border-line">
+      {[header, ...rows].map((row, index) => <View key={index} className={`flex-row ${index === 0 ? 'bg-surface-secondary' : 'border-t border-line'}`}>
+        {row.map((cell, column) => <View key={column} className={`min-w-0 flex-1 p-2 ${column ? 'border-l border-line' : ''}`}>
+          <Text selectable className={`text-sm leading-6 text-content-secondary ${index === 0 ? 'font-semibold' : ''}`}>{cell}</Text>
+        </View>)}
+      </View>)}
+    </View>;
+  }
+  html(text: string, styles?: TextStyle): ReactNode { return this.text(text, styles); }
 }
-
-const INLINE = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|!?\[[^\]]*\]\([^)\s]+\)|\*[^*\s][^*]*\*)/g;
-
-function inline(text: string): ReactNode[] {
-  return text.split(INLINE).map((part, index) => {
-    if (!part) return null;
-    if ((part.startsWith('**') && part.endsWith('**')) || (part.startsWith('__') && part.endsWith('__'))) {
-      return <Text key={index} className="font-semibold text-content">{part.slice(2, -2)}</Text>;
-    }
-    if (part.startsWith('`') && part.endsWith('`') && part.length > 1) {
-      return <Text key={index} className="rounded bg-surface-tertiary px-1 font-mono text-[13px] text-content">{part.slice(1, -1)}</Text>;
-    }
-    const link = /^!?\[([^\]]*)\]\(([^)\s]+)\)$/.exec(part);
-    if (link) {
-      const href = link[2];
-      // `![name](attachment:key)` reads as an inline chip that opens the viewer (ContentMarkdown
-      // rewrites the image marker to a link, entry:155121–155126).
-      if (part.startsWith('!') && href.startsWith('attachment:')) return <AttachmentChip key={index} token={href.slice('attachment:'.length)} name={link[1]} />;
-      const chip = /^([a-z]+):([A-Za-z0-9_-]+)$/.exec(href);
-      if (chip && CHIP_SCHEMES.has(chip[1]) && !part.startsWith('!')) return <RefChip key={index} scheme={chip[1]} id={chip[2]} label={link[1]} />;
-      const web = /^https?:\/\//.test(href);
-      return (
-        <Text key={index} className={web ? 'text-accent hover:underline' : 'text-content'} onPress={web ? () => void Linking.openURL(href) : undefined}>
-          {link[1] || href}
-        </Text>
-      );
-    }
-    if (part.length > 2 && part.startsWith('*') && part.endsWith('*')) return <Text key={index} className="italic">{part.slice(1, -1)}</Text>;
-    return <Fragment key={index}>{part}</Fragment>;
-  });
-}
-
-const HEADING_CLASS = ['', 'text-lg font-semibold', 'text-base font-semibold', 'text-sm font-semibold', 'text-sm font-semibold', 'text-sm font-medium', 'text-sm font-medium'];
 
 export function SpecMarkdown({ content, onToggleTask }: { content: string; onToggleTask?: (index: number, checked: boolean) => void }) {
-  const blocks = parse(unwrapCodeWrappedMarkers(content).trim());
-  return (
-    <View className="w-full gap-2">
-      {blocks.map((block, index) => {
-        switch (block.kind) {
-          case 'heading':
-            return <Text key={index} className={`${HEADING_CLASS[block.level]} mt-1 leading-6 text-content`}>{inline(block.text)}</Text>;
-          case 'code':
-            return (
-              <View key={index} className="rounded-md border border-line bg-surface-secondary px-3 py-2">
-                <Text className="font-mono text-xs leading-5 text-content" selectable>{block.text}</Text>
-              </View>
-            );
-          case 'rule':
-            return <View key={index} className="my-1 border-t border-line" />;
-          case 'quote':
-            return <Text key={index} className="border-l-2 border-line-strong pl-3 text-sm leading-6 text-content-secondary">{inline(block.text)}</Text>;
-          case 'item':
-            return (
-              <View key={index} className="flex flex-row items-start gap-2" style={{ paddingLeft: block.depth * 16 }}>
-                {block.task ? (
-                  <Pressable
-                    accessibilityRole="checkbox"
-                    accessibilityState={{ checked: block.task.checked, disabled: !onToggleTask }}
-                    disabled={!onToggleTask}
-                    onPress={() => block.task && onToggleTask?.(block.task.index, !block.task.checked)}
-                    className={`mt-[3px] h-4 w-4 items-center justify-center rounded border ${block.task.checked ? 'border-accent bg-accent' : 'border-line-strong bg-surface-inset'}`}
-                  >
-                    {block.task.checked ? <Icon name="check" size={11} color="#ffffff" /> : null}
-                  </Pressable>
-                ) : (
-                  <Text className="w-4 text-center text-sm leading-6 text-content-tertiary">{block.marker}</Text>
-                )}
-                <Text className={`min-w-0 flex-1 text-sm leading-6 ${block.task?.checked ? 'text-content-tertiary line-through' : 'text-content-secondary'}`} selectable>
-                  {inline(block.text)}
-                </Text>
-              </View>
-            );
-          case 'para':
-            return <Text key={index} className="text-sm leading-6 text-content-secondary" selectable>{inline(block.text)}</Text>;
-        }
-      })}
-    </View>
-  );
+  const tokens = useTokens(); const { resolved } = useTheme();
+  const renderer = useMemo(() => new ContentRenderer(onToggleTask), [onToggleTask]);
+  const styles = useMemo<MarkedStyles>(() => ({
+    text: { color: tokens.textSecondary, fontSize: 14, lineHeight: 24, fontFamily: 'Inter' },
+    paragraph: { marginTop: 0, marginBottom: 8 },
+    h1: { color: tokens.textPrimary, fontSize: 20, lineHeight: 28, fontWeight: '600', marginVertical: 8 },
+    h2: { color: tokens.textPrimary, fontSize: 18, lineHeight: 26, fontWeight: '600', marginVertical: 8 },
+    h3: { color: tokens.textPrimary, fontSize: 16, lineHeight: 24, fontWeight: '600' },
+    h4: { color: tokens.textPrimary, fontSize: 14, fontWeight: '600' },
+    h5: { color: tokens.textPrimary, fontSize: 14 }, h6: { color: tokens.textPrimary, fontSize: 14 },
+    link: { color: tokens.accent }, strong: { fontWeight: '600' },
+    code: { backgroundColor: tokens.surfaceSecondary, padding: 12, borderRadius: 6, marginVertical: 8 },
+    codeText: { color: tokens.textPrimary, fontFamily: 'JetBrains Mono', fontSize: 12, lineHeight: 20 },
+    codespan: { color: tokens.textPrimary, backgroundColor: tokens.surfaceTertiary, fontFamily: 'JetBrains Mono', fontSize: 13 },
+    blockquote: { borderLeftColor: tokens.borderStrong, borderLeftWidth: 2, paddingLeft: 12, marginVertical: 8, backgroundColor: 'transparent' },
+    hr: { borderColor: tokens.borderDefault, borderWidth: 0.5 },
+    list: { marginVertical: 4 }, li: { color: tokens.textSecondary, fontSize: 14, lineHeight: 24 },
+    table: { borderColor: tokens.borderDefault, borderWidth: 1 },
+    tableRow: { borderColor: tokens.borderDefault, borderBottomWidth: 1 }, tableCell: { padding: 8 },
+  }), [tokens]);
+  const value = useMemo(() => markTaskItems(unwrapCodeWrappedMarkers(content).trim()), [content]);
+  const elements = useMarkdown(value, { renderer, styles, colorScheme: resolved });
+  return <View className="w-full" testID="content-markdown">{elements}</View>;
 }

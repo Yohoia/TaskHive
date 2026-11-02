@@ -11,10 +11,10 @@
 // has no value field and the input route encrypts the value straight into the secrets store.
 import { getStore } from './store';
 import { activeRunOf, RunError, type ToolHandler } from './runs';
-import { deleteAgent, deleteSecret, deleteTodo, saveSecret, secretPatch, type Emit } from './resources';
+import { deleteAgent, deleteGrantedResource, deleteTopic, deleteSecret, deleteTodo, saveSecret, secretPatch, type Emit } from './resources';
 import type { RemoteToolDef } from '../shared/executor';
 import { questionRefMarker } from '../../packages/types/src/question';
-import { parseConfirmPayload, parseInputPayload, type ConfirmItem, type SetSecretInput, type UpdateTeamInput } from '../../packages/types/src/cards';
+import { LOCAL_CONFIRM_ACTIONS, parseConfirmPayload, parseInputPayload, type ConfirmItem, type SetSecretInput, type UpdateTeamInput } from '../../packages/types/src/cards';
 
 type Row = { id: string; [key: string]: any };
 type Body = Record<string, any>;
@@ -28,7 +28,7 @@ const ids = (value: unknown): string[] => {
 const reasonOf = (p: Body) => (typeof p.reason === 'string' && p.reason.trim() ? { reason: p.reason.trim().slice(0, 1000) } : {});
 
 export const CARD_PROMPT = [
-  'Destructive actions (delete_todos, delete_agents, delete_secrets) only propose: they put a confirmation card in this conversation and nothing is deleted until the user clicks it. Propose only what the user asked to delete, and read ids with todos, agents or secrets first.',
+  'Destructive actions (delete_todos, delete_agents, delete_secrets, delete_skills, delete_mcp_servers, delete_providers, delete_topics) only propose: they put a confirmation card in this conversation and nothing is deleted until the user clicks it. Propose only what the user asked to delete, and read ids with todos, agents or secrets first.',
   'Secret values never enter this conversation: set_secret puts a secure input card here where the user types the value. Never ask the user to paste a secret into the chat. update_team proposes a new team name and/or charter on an editable card; the charter is replaced whole, so carry over every line that stays.',
   'Each of these calls ends your turn. The user\'s decision arrives as their next message; report it, and do not repeat the proposal unless asked.',
 ].join('\n');
@@ -42,6 +42,14 @@ const DEFS: RemoteToolDef[] = [
   def('delete_todos', 'Delete todos', 'Propose deleting todos (todoIds). Shows a confirmation card; nothing is deleted until the user confirms. Ends the turn.', { todoIds: arr, reason }, ['todoIds']),
   def('delete_agents', 'Remove agents', 'Propose removing agents from the team (agentIds). Shows a confirmation card. Ends the turn.', { agentIds: arr, reason }, ['agentIds']),
   def('delete_secrets', 'Delete secrets', 'Propose deleting team secrets (secretIds from secrets). Shows a confirmation card. Ends the turn.', { secretIds: arr, reason }, ['secretIds']),
+  def('delete_skills', 'Delete skills', 'Propose deleting skills. Shows a confirmation card; nothing changes until confirmed. Ends the turn.', { skillIds: arr, reason }, ['skillIds']),
+  def('delete_mcp_servers', 'Delete connections', 'Propose deleting MCP connections. Shows a confirmation card; nothing changes until confirmed. Ends the turn.', { serverIds: arr, reason }, ['serverIds']),
+  def('delete_providers', 'Delete providers', 'Propose deleting model services. Shows a confirmation card; nothing changes until confirmed. Ends the turn.', { providerIds: arr, reason }, ['providerIds']),
+  def('delete_topics', 'Delete topics', 'Propose deleting other Chief topics (never this topic). Shows a confirmation card; nothing changes until confirmed. Ends the turn.', { topicIds: arr, reason }, ['topicIds']),
+  def('skills', 'skills', 'List team skills: ids and names only, never credentials.', {}, [], false),
+  def('mcp_servers', 'mcp_servers', 'List team mcp_servers: ids and names only, never credentials.', {}, [], false),
+  def('providers', 'providers', 'List team providers: ids and names only, never credentials.', {}, [], false),
+  def('topics', 'topics', 'List team topics: ids and names only, never credentials.', {}, [], false),
   def('set_secret', 'Set secret', 'Put a secure input card in the conversation for the user to enter a secret\'s value. Pass the environment variable name (letters, digits, underscores), an optional description and projectId (project-scoped), or secretId to replace an existing secret\'s value. You never see or pass the value. Ends the turn.',
     { name: { type: 'string', maxLength: 200 }, description: { type: 'string', maxLength: 500 }, projectId: { type: 'string' }, secretId: { type: 'string' } }, ['name']),
   def('update_team', 'Update team info', 'Put an editable card proposing a new team name and/or charter (the whole new charter). Only on the user\'s explicit request. Ends the turn.',
@@ -91,6 +99,39 @@ export function cardToolset(ctx: { teamId: string; threadId: string; runId: stri
       const items: ConfirmItem[] = ids(p.secretIds).map(id => { const secret = team<Row>('secrets', id, 'secret'); return { id: secret.id, label: secret.name, ...(secret.projectId ? { subtitle: projectName(secret.projectId) } : {}) }; });
       return propose('confirm', { action: 'delete_secrets', items, ...reasonOf(p) });
     },
+    delete_skills(p) {
+      const items: ConfirmItem[] = ids(p.skillIds).map(id => {
+        const row = team<Row>('skills', id, 'skills');
+        return { id: row.id, label: row.name ?? row.label ?? row.title ?? row.providerId ?? row.id };
+      });
+      return propose('confirm', { action: 'delete_skills', items, ...reasonOf(p) });
+    },
+    delete_mcp_servers(p) {
+      const items: ConfirmItem[] = ids(p.serverIds).map(id => {
+        const row = team<Row>('mcp-servers', id, 'mcp-servers');
+        return { id: row.id, label: row.name ?? row.label ?? row.title ?? row.providerId ?? row.id };
+      });
+      return propose('confirm', { action: 'delete_mcp_servers', items, ...reasonOf(p) });
+    },
+    delete_providers(p) {
+      const items: ConfirmItem[] = ids(p.providerIds).map(id => {
+        const row = team<Row>('providers', id, 'providers');
+        return { id: row.id, label: row.name ?? row.label ?? row.title ?? row.providerId ?? row.id };
+      });
+      return propose('confirm', { action: 'delete_providers', items, ...reasonOf(p) });
+    },
+    delete_topics(p) {
+      const items: ConfirmItem[] = ids(p.topicIds).map(id => {
+        const row = team<Row>('threads', id, 'threads');
+        if (row.id === ctx.threadId) throw new Error('This Chief topic cannot delete itself; use its topic menu.');
+        return { id: row.id, label: row.name ?? row.label ?? row.title ?? row.providerId ?? row.id };
+      });
+      return propose('confirm', { action: 'delete_topics', items, ...reasonOf(p) });
+    },
+    skills() { return store().list<Row>('skills').filter(row => row.teamId === ctx.teamId).map(row => `- ${row.name ?? row.label ?? row.title ?? row.providerId ?? row.id} — id: ${row.id}`).join('\n') || 'None yet.'; },
+    mcp_servers() { return store().list<Row>('mcp-servers').filter(row => row.teamId === ctx.teamId).map(row => `- ${row.name ?? row.label ?? row.title ?? row.providerId ?? row.id} — id: ${row.id}`).join('\n') || 'None yet.'; },
+    providers() { return store().list<Row>('providers').filter(row => row.teamId === ctx.teamId).map(row => `- ${row.name ?? row.label ?? row.title ?? row.providerId ?? row.id} — id: ${row.id}`).join('\n') || 'None yet.'; },
+    topics() { return store().list<Row>('threads').filter(row => row.teamId === ctx.teamId).map(row => `- ${row.name ?? row.label ?? row.title ?? row.providerId ?? row.id} — id: ${row.id}`).join('\n') || 'None yet.'; },
     set_secret(p) {
       // The value is entered on the card only; a model that tries to pass one is refused.
       if ('value' in p) throw new Error('Never pass a secret value; the user types it on the card.');
@@ -131,6 +172,7 @@ function liveCard(docId: string, kind: 'confirm' | 'input'): { doc: Row; thread:
   if (!thread || thread.teamId !== doc.teamId) throw new RunError(404, 'document_not_found');
   if (doc.answeredAt != null) throw new RunError(409, 'card_decided');
   if (activeRunOf(thread.id)) throw new RunError(409, 'run_active');
+  if (thread.pendingRestore) throw new RunError(409, 'restore_pending');
   if (store().list<Row>('messages').some(m => m.conversationId === thread.id && m.role === 'user' && m.createdAt > doc.createdAt)) throw new RunError(409, 'card_expired');
   return { doc, thread };
 }
@@ -148,7 +190,7 @@ export function decideCard(docId: string, body: Body, publish: Publish, emit: Em
   const { doc } = liveCard(docId, 'confirm');
   if (body.decision !== 'confirm' && body.decision !== 'cancel') throw new RunError(400, 'invalid_decision');
   const payload = parseConfirmPayload(doc.content);
-  if (!payload) throw new RunError(400, 'invalid_document');
+  if (!payload || !(LOCAL_CONFIRM_ACTIONS as readonly string[]).includes(payload.action) || !payload.items.length) throw new RunError(400, 'invalid_document');
   if (body.decision === 'cancel') { publish(doc.teamId, 'document', record(doc, 'cancelled')); return { ok: true }; }
   // Marked first, so a concurrent second confirm cannot run the deletes again.
   publish(doc.teamId, 'document', record(doc, 'confirmed'));
@@ -158,7 +200,17 @@ export function decideCard(docId: string, body: Body, publish: Publish, emit: Em
       if (payload.action === 'delete_todos') { const todo = store().get<Row>('todos', item.id); if (!todo || todo.teamId !== doc.teamId) throw new Error('gone'); deleteTodo(todo, emit); }
       else if (payload.action === 'delete_agents') { const agent = store().get<Row>('agents', item.id); if (!agent || agent.teamId !== doc.teamId) throw new Error('gone'); deleteAgent(doc.teamId, agent, emit); }
       else if (payload.action === 'delete_secrets') { const secret = store().get<Row>('secrets', item.id); if (!secret || secret.teamId !== doc.teamId) throw new Error('gone'); deleteSecret(secret); }
-      else throw new Error('unsupported');
+      else if (payload.action === 'delete_skills' || payload.action === 'delete_mcp_servers') {
+        const collection = payload.action === 'delete_skills' ? 'skills' : 'mcp-servers';
+        const resource = store().get<Row>(collection, item.id); if (!resource || resource.teamId !== doc.teamId) throw new Error('gone');
+        deleteGrantedResource(doc.teamId, resource, collection, publish);
+      } else if (payload.action === 'delete_providers') {
+        const provider = store().get<Row>('providers', item.id); if (!provider || provider.teamId !== doc.teamId) throw new Error('gone');
+        store().delete('providers', provider.id);
+      } else if (payload.action === 'delete_topics') {
+        const topic = store().get<Row>('threads', item.id); if (!topic || topic.teamId !== doc.teamId || topic.id === doc.buildId) throw new Error('gone');
+        deleteTopic(topic, emit);
+      } else throw new Error('unsupported');
     } catch { failed.push(item.id); }
   }
   return failed.length ? { ok: true, failed } : { ok: true };

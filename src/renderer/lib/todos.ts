@@ -47,6 +47,17 @@ export function findTaskMarkers(text: string): { at: number; checked: boolean }[
   return markers;
 }
 
+// Original module 698: disguise task markers as code spans before marked lexes the list.
+// This preserves the same source indexes used by setTaskChecked, including nested quotes/lists.
+export function markTaskItems(text: string): string {
+  let result = ''; let offset = 0;
+  for (const [index, marker] of findTaskMarkers(text).entries()) {
+    result += text.slice(offset, marker.at) + '`\ue001' + (marker.checked ? 'x' : '-') + index + '`';
+    offset = marker.at + 3;
+  }
+  return result + text.slice(offset);
+}
+
 export function setTaskChecked(text: string, index: number, checked: boolean): string {
   const marker = findTaskMarkers(text)[index];
   return marker ? text.slice(0, marker.at) + (checked ? '[x]' : '[ ]') + text.slice(marker.at + 3) : text;

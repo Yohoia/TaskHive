@@ -21,6 +21,8 @@
     "test:e2e": "npm run build && electron tests/e2e/smoke-electron.cjs",
     "test:task": "npm run build && electron tests/e2e/smoke-task.cjs",
     "test:routes": "npm run build && electron tests/e2e/smoke-routes.cjs",
+    "test:live": "node tests/e2e/smoke-live.mjs",
+    "test:live:packaged": "TASKHIVE_LIVE_PACKAGED=1 node tests/e2e/smoke-live.mjs",
     "package": "node scripts/package.mjs"
   },
   "dependencies": {

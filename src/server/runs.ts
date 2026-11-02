@@ -269,7 +269,7 @@ export async function settleRuns(): Promise<void> { await Promise.all([...state(
 export async function dispatch(step: ExecutorStep, run: ActiveRun, onDoneHandler: (result: ExecutorDone) => void | Promise<void>, options: DispatchOptions = {}): Promise<void> {
   let finish!: () => void; const finished = new Promise<void>(resolve => { finish = resolve; });
   // Every step resolves its own team's attachment markers (attachments.ts).
-  step.attachments ??= attachmentScope(step.conversationId);
+  if (!step.reportOnly) step.attachments ??= attachmentScope(step.conversationId);
   state().pending.set(step.stepId, { run, onDone: onDoneHandler, onTool: options.onTool, cleanup: options.cleanup, finished, finish }); runtimeChanged();
   try {
     if (options.prepare) {
@@ -439,11 +439,14 @@ export function capabilitiesFor(teamId: string, agent: Row, scope: { projectId?:
 // ── Chief turns ──────────────────────────────────────────────────────────────────────────────
 // The chief's system note and team tools come from chiefTools.ts (passed in by api.ts).
 export interface ChiefTurnInput {
+  automatic?: boolean;
   teamId: string;
   thread: Row;
   content: string;
   clientMessageId?: string;
   agent: Row;
+  charter?: string;
+  compactionModel?: ExecutorStep['compactionModel'];
   onFinished: (thread: Row) => void;
   onDocument?: (doc: Row) => void;
   questionAnswer?: PreparedAnswer;
@@ -451,7 +454,7 @@ export interface ChiefTurnInput {
   toolset: { prompt: string; defs: RemoteToolDef[]; onTool: ToolHandler };
 }
 
-export function startChiefTurn({ teamId, thread, content, clientMessageId, agent, onFinished, toolset, machineId, questionAnswer, onDocument }: ChiefTurnInput): { runId: string } {
+export function startChiefTurn({ teamId, thread, content, clientMessageId, agent, charter, compactionModel, onFinished, toolset, machineId, questionAnswer, onDocument, automatic = false }: ChiefTurnInput): { runId: string } {
   if (runsStopping()) throw new RunError(503, 'executor_unavailable');
   if (activeRunOf(thread.id)) throw new RunError(409, 'run_active');
   const model = modelConfigFor(teamId, agent);
@@ -462,13 +465,13 @@ export function startChiefTurn({ teamId, thread, content, clientMessageId, agent
   if (store().get('messages', userMessageId)) throw new RunError(409, 'duplicate_message');
   store().transaction(() => {
     if (questionAnswer) commitQuestionAnswer(questionAnswer, runId);
-    store().put('messages', { id: userMessageId, conversationId: thread.id, buildId: thread.id, role: 'user', content, phase: 'chief', createdAt: now, ...(questionAnswer ? { origin: 'answer' } : {}) });
+    store().put('messages', { id: userMessageId, conversationId: thread.id, buildId: thread.id, role: 'user', content, phase: 'chief', createdAt: now, ...(automatic ? { origin: 'synthetic', automatic: true } : questionAnswer ? { origin: 'answer' } : {}) });
   });
   if (questionAnswer) onDocument?.(store().get<Row>('documents', questionAnswer.doc.id)!);
   const run: ActiveRun = { id: runId, conversationId: thread.id, text: '', phase: 'chief', agent: runAgent, machineId, createdAt: now + 1 };
   emit(thread.id, {
     type: 'step_start', assistantMessageId: runId, messagePhase: 'chief',
-    userMessageId, userPhase: 'chief', userText: content, userCreatedAt: now, assistantCreatedAt: run.createdAt, agent: runAgent,
+    userMessageId, userPhase: 'chief', userText: content, automatic, userCreatedAt: now, assistantCreatedAt: run.createdAt, agent: runAgent,
   });
   const questions = questionToolset({ teamId, conversationId: thread.id, runId, agentId: agent.id, scope: 'chief', phase: 'chief', publish: (_team, _type, doc) => onDocument?.(doc) });
   // The chief's memory is the memory of the agent it runs as, every project's entries (memory.ts).
@@ -480,16 +483,18 @@ export function startChiefTurn({ teamId, thread, content, clientMessageId, agent
   const { secretsPrompt: _none, ...capabilities } = capabilitiesFor(teamId, agent, { shell: false });
   const step: ExecutorStep = {
     stepId: runId,
+    reportOnly: automatic,
     conversationId: thread.id,
     cwd: chiefDir,
     agentDir: join(store().dataDir, 'pi'),
     sessionDir: join(store().dataDir, 'pi', 'sessions', thread.id),
     persistent: true,
     prompt: content,
-    appendSystemPrompt: `${toolset.prompt}\n${QUESTION_PROMPT}\n${CARD_PROMPT}\n${memory.prompt}`,
+    appendSystemPrompt: [charter?.trim() ? `## Team charter\n${charter.trim()}` : '', toolset.prompt, QUESTION_PROMPT, CARD_PROMPT, memory.prompt].filter(Boolean).join('\n\n'),
+    compactionModel,
     tools: [],
-    remoteTools: [...toolset.defs, ...questions.defs, ...cards.defs, ...memory.defs],
-    ...capabilities,
+    remoteTools: automatic ? toolset.defs : [...toolset.defs, ...questions.defs, ...cards.defs, ...memory.defs],
+    ...(!automatic ? capabilities : {}),
     ...model,
   };
   void dispatch(step, run, result => {
@@ -499,11 +504,16 @@ export function startChiefTurn({ teamId, thread, content, clientMessageId, agent
       id: runId, conversationId: thread.id, buildId: thread.id, role: 'assistant',
       content: withQuestionRefs(failed && !result.text ? result.error! : result.text, questionIds(runId)),
       phase: 'chief', agent: runAgent, createdAt: run.createdAt, durationMs: result.durationMs,
+      userMessageId, ...(result.sessionLeafEntryId !== undefined ? { sessionLeafEntryId: result.sessionLeafEntryId } : {}),
       ...(failed ? { isError: true } : {}),
       ...(stopReason ? { stopReason } : {}),
       ...(stopReason === 'error' && result.stopError ? { stopError: result.stopError } : {}),
     });
     if (result.usage) recordUsage(teamId, runAgent, result.usage);
+    for (const summary of result.compactionUsage ?? []) {
+      const { provider, modelId, ...usage } = summary;
+      recordUsage(teamId, { provider, modelId }, usage);
+    }
     const current = store().get<Row>('threads', thread.id);
     if (current) {
       const finishedAt = Date.now();
@@ -512,7 +522,7 @@ export function startChiefTurn({ teamId, thread, content, clientMessageId, agent
     memory.notice(run.createdAt);
     if (failed) emit(thread.id, { type: 'failed', messageId: runId, error: result.error, durationMs: result.durationMs });
     else emit(thread.id, { type: 'state', messageId: runId, durationMs: result.durationMs, ...(stopReason ? { stopReason } : {}) });
-  }, { onTool: (name, params) => memory.handles(name) ? memory.onTool(name, params) : ['ask_user', 'close_question'].includes(name) ? questions.onTool(name, params) : cards.handles(name) ? cards.onTool(name, params) : toolset.onTool(name, params) });
+  }, { onTool: (name, params) => automatic ? toolset.onTool(name, params) : memory.handles(name) ? memory.onTool(name, params) : ['ask_user', 'close_question'].includes(name) ? questions.onTool(name, params) : cards.handles(name) ? cards.onTool(name, params) : toolset.onTool(name, params) });
   return { runId };
 }
 

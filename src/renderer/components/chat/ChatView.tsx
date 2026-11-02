@@ -13,7 +13,9 @@ import { parseDocMarkers, stripDocMarkers } from '../../lib/builds';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Pressable, ScrollView, Text, TextInput, View, useWindowDimensions } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
-import { avatarInitial } from '../../../../packages/core/src/avatar';
+import { AgentAvatar } from '../team/AgentAvatar';
+import type { AvatarActor } from '../../../../packages/core/src/avatar';
+import { restoreConversation } from '../../lib/builds';
 import { useStore } from '../../lib/store';
 import {
   chiefStore, currentThreadIdOf, ensureThread, fetchChief, membersStore, projectsStore,
@@ -26,8 +28,10 @@ import { LiveTrailer, TurnStatus } from './TurnTrailer';
 import { useT } from '../../lib/i18n';
 import { localizeApiError } from '../../lib/apiErrors';
 import { threadLabel } from '../../lib/shell';
+import { markThreadRead } from '../../lib/shell';
+import { subscribeTeamEvents } from '../../lib/stores';
 import { toast } from '../../lib/toast';
-import { Button } from '../ui';
+import { Button, ConfirmDialog } from '../ui';
 import { Icon } from '../icons';
 import { anchorBelow, openActionMenu } from '../ContextMenu';
 import { ChiefEmptyState } from './ChiefEmptyState';
@@ -59,19 +63,8 @@ function useCurrentThread() {
   return { id, thread: threads.find(thread => thread.id === id) ?? null, drafting: id === null };
 }
 
-function Face({ name, user }: { name: string | null; user?: boolean }) {
-  if (!name) {
-    return (
-      <View className="h-5 w-5 items-center justify-center rounded-full bg-surface-tertiary">
-        <Icon name="person" size={11} className="text-content-tertiary" />
-      </View>
-    );
-  }
-  return (
-    <View className={`items-center justify-center rounded-full ${user ? 'h-6 w-6 bg-surface-tertiary' : 'h-6 w-6 bg-accent/15'}`}>
-      <Text className={`text-[11px] font-semibold ${user ? 'text-content-secondary' : 'text-accent'}`}>{avatarInitial({ displayName: name }).toUpperCase()}</Text>
-    </View>
-  );
+function Face({ name, user, actor }: { name: string | null; user?: boolean; actor?: AvatarActor | null }) {
+  return <AgentAvatar actor={actor ?? (name ? { displayName: name, type: user ? 'user' : 'agent' } : null)} size="md" />;
 }
 
 export function ChatHeader({ leading, toggleRoom, chief }: { leading?: ReactNode; toggleRoom?: boolean; chief: ChiefResponse | null }) {
@@ -85,11 +78,7 @@ export function ChatHeader({ leading, toggleRoom, chief }: { leading?: ReactNode
     <View className="h-11 flex-row items-center gap-1.5 border-b border-line px-3">
       {leading}
       <Pressable accessibilityRole="button" accessibilityLabel={t('chief.settings')} onPress={openSettings} className="h-7 w-7 items-center justify-center rounded-md active:bg-surface-hover">
-        {agent ? (
-          <View className="h-5 w-5 items-center justify-center rounded-full bg-accent/15">
-            <Text className="text-[10px] font-semibold text-accent">{avatarInitial(agent).toUpperCase()}</Text>
-          </View>
-        ) : <Face name={null} />}
+        <AgentAvatar actor={agent} size="sm" />
       </Pressable>
       <View className="min-w-0 shrink">
         <Text className={`shrink text-sm font-medium ${!drafting && !thread?.title ? 'text-content-tertiary' : 'text-content'}`} numberOfLines={1}>{title}</Text>
@@ -119,11 +108,13 @@ export function ChatHeader({ leading, toggleRoom, chief }: { leading?: ReactNode
   );
 }
 
-function MessageRow({ message, userName, agentName, conversationId, turnBusy, superseded }: { message: ChatMessage; userName: string; agentName: string | null; conversationId: string; turnBusy?: boolean; superseded?: boolean }) {
+function MessageRow({ message, userName, agentName, conversationId, turnBusy, superseded, onRestore, actor }: { onRestore?: () => void; actor?: AvatarActor | null; message: ChatMessage; userName: string; agentName: string | null; conversationId: string; turnBusy?: boolean; superseded?: boolean }) {
   const { t } = useT();
   const text = String(message.content ?? '');
   // A chief turn that touched memory ends with the memory_changed notice (memory.ts).
   const memoryNotice = message.role === 'system' ? memoryNoticeOf(text) : null;
+  if (message.automatic) return null;
+  if (message.watchNotice) return <View className="gap-1 rounded-lg border border-line bg-surface-secondary p-3"><Text className="text-xs text-content-tertiary">{t('followup_notice')}</Text><SpecMarkdown content={text} /></View>;
   if (memoryNotice) return <View className="items-center"><MemoryNoticeLine notice={memoryNotice} /></View>;
   const user = message.role === 'user';
   const docs = user ? [] : parseDocMarkers(text);
@@ -131,7 +122,7 @@ function MessageRow({ message, userName, agentName, conversationId, turnBusy, su
   return (
     <View className="flex-row items-start gap-2.5">
       <View className="h-6 w-6 items-center justify-center">
-        <Face name={user ? userName : agentName} user={user} />
+        <Face name={user ? userName : agentName} user={user} actor={actor} />
       </View>
       <View className="min-w-0 flex-1">
         {user ? (
@@ -149,6 +140,10 @@ function MessageRow({ message, userName, agentName, conversationId, turnBusy, su
             <View className="mt-1 flex-row items-center"><TurnStatus end={message as never} /></View>
           </View>
         )}
+        {user && onRestore ? <Pressable accessibilityRole="button" accessibilityLabel={t('chat.restore_here')} disabled={turnBusy}
+          onPress={onRestore} className={`mt-1 h-6 w-6 items-center justify-center rounded hover:bg-surface-hover ${turnBusy ? 'opacity-40' : ''}`}>
+          <Icon name="restore" size={13} className="text-content-tertiary" />
+        </Pressable> : null}
         {docs.map(id => <DocumentCard key={id} id={id} conversationId={conversationId} turnBusy={turnBusy} superseded={superseded} />)}
       </View>
     </View>
@@ -157,7 +152,7 @@ function MessageRow({ message, userName, agentName, conversationId, turnBusy, su
 
 // The in-flight Chief turn: streamed text, then the trailer (stage / retry status or the trace
 // preview, with the turn's tool calls behind the chevron).
-function LiveRow({ turn, agentName }: { turn: LiveTurn; agentName: string | null }) {
+function LiveRow({ turn, agentName, actor }: { turn: LiveTurn; agentName: string | null; actor?: AvatarActor | null }) {
   const { t } = useT();
   const status = turn.retry ? t('chat.retrying')
     : turn.stage === 'prepare' ? t('chat.stage_prepare')
@@ -165,7 +160,7 @@ function LiveRow({ turn, agentName }: { turn: LiveTurn; agentName: string | null
     : null;
   return (
     <View className="flex-row items-start gap-2.5">
-      <View className="h-6 w-6 items-center justify-center"><Face name={agentName} /></View>
+      <View className="h-6 w-6 items-center justify-center"><Face name={agentName} actor={actor} /></View>
       <View className="min-w-0 flex-1 pt-0.5">
         {turn.text ? <SpecMarkdown content={turn.text} /> : null}
         <View className="mt-1"><LiveTrailer blocks={turn.blocks} startedAt={turn.createdAt} statusLabel={status} /></View>
@@ -185,9 +180,18 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
   const { session } = useStore(sessionStore);
   const chief = useChiefData();
   const { id: threadId, drafting } = useCurrentThread();
-  const { messages, chips, live, steerPending, send: sendTurn, sendSteer, retractSteer, stop } = useConversation(teamId, threadId);
+  useFocusEffect(useCallback(() => {
+    if (!teamId || !threadId) return;
+    const read = () => { if (document.visibilityState === 'visible') void markThreadRead(teamId, threadId).catch(() => undefined); };
+    read(); window.addEventListener('focus', read);
+    const unsubscribe = subscribeTeamEvents(event => { if (event.type === 'notification' && document.hasFocus()) read(); });
+    return () => { window.removeEventListener('focus', read); unsubscribe(); };
+  }, [teamId, threadId]));
+  const { messages, chips, live, steerPending, restoreMessageIds, reload, send: sendTurn, sendSteer, retractSteer, stop } = useConversation(teamId, threadId);
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const [restoreAsk, setRestoreAsk] = useState<ChatMessage | null>(null);
+  const [restoring, setRestoring] = useState(false);
   const inputRef = useRef<TextInput>(null);
   const scrollRef = useRef<ScrollView>(null);
   // Attachments (paperclip, paste, drop) ride with the typed text; markers join it on send.
@@ -206,7 +210,7 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
 
   const send = async (interrupt = false) => {
     const content = files.compose(draft);
-    if (!teamId || !content || sending || files.pending) return;
+    if (!teamId || !content || sending || restoring || files.pending) return;
     setSending(true);
     try {
       if (live && threadId) {
@@ -227,11 +231,24 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
     }
   };
 
+  const restoreTo = async (message: ChatMessage) => {
+    if (!threadId || live || restoring) return;
+    setRestoreAsk(null); setRestoring(true);
+    const id = toast.loading(t('chat.restoring_toast'));
+    try {
+      const result = await restoreConversation(threadId, message.id);
+      await reload();
+      if (result.restored) toast.success(t('chat.restored_toast'), { id }); else toast.error(t('chat.restore_failed'), { id });
+      setDraft(message.content); requestAnimationFrame(() => inputRef.current?.focus());
+    } catch (error) { toast.error(localizeApiError(t, error), { id }); }
+    finally { setRestoring(false); }
+  };
+
   const userName = members.find(member => member.actorId === session?.esUserId)?.actor?.displayName ?? session?.user?.name ?? '';
   const agentName = chief?.agentActor?.displayName ?? null;
   const column = readingColumn ? { width: '100%' as const, maxWidth: CHAT_COLUMN_MAX, alignSelf: 'center' as const } : { width: '100%' as const };
   const running = !!live;
-  const canSend = (!!draft.trim() || files.markers.length > 0) && !files.pending && !sending;
+  const canSend = (!!draft.trim() || files.markers.length > 0) && !files.pending && !sending && !restoring;
 
   return (
     <View className="flex-1 bg-surface">
@@ -267,8 +284,8 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
           ) : (
             <ChipsContext.Provider value={chips}>
               <View className="gap-5">
-                {messages.filter(message => message.id !== live?.id).map((message, index, shown) => <MessageRow conversationId={threadId!} turnBusy={!!live} key={message.id} message={message} userName={userName} agentName={agentName} superseded={shown.slice(index + 1).some(row => row.role === 'user')} />)}
-                {live ? <LiveRow turn={live} agentName={agentName} /> : null}
+                {messages.filter(message => message.id !== live?.id).map((message, index, shown) => <MessageRow conversationId={threadId!} turnBusy={!!live} key={message.id} message={message} actor={message.role === 'user' ? members.find(row => row.actorId === session?.esUserId)?.actor : members.find(row => row.actorId === message.agent?.agentId)?.actor ?? chief?.agentActor} onRestore={restoreMessageIds.includes(message.id) && !restoring ? () => setRestoreAsk(message) : undefined} userName={userName} agentName={agentName} superseded={shown.slice(index + 1).some(row => row.role === 'user')} />)}
+                {live ? <LiveRow turn={live} agentName={agentName} actor={chief?.agentActor} /> : null}
               </View>
             </ChipsContext.Provider>
           )}
@@ -325,6 +342,7 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
           </Pressable>
         </View>
       </View>
+      {restoreAsk ? <ConfirmDialog danger title={t('chat.restore_here')} message={t('chief_restore_hint')} confirmText={t('chat.restore_confirm')} cancelText={t('common.cancel')} onConfirm={() => void restoreTo(restoreAsk)} onClose={() => setRestoreAsk(null)} /> : null}
     </View>
   );
 }

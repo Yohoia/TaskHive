@@ -254,6 +254,8 @@ export default function TodoDetailPage() {
           ? small(t('build.reopen'), () => void reopen(), reopening)
           : phase === 'failed'
             ? small(t('build.run_again'), () => setStarting(true), confirming)
+            : phase === 'todo'
+              ? small(t('todos.start'), () => setStarting(true), confirming)
             : shownBuildId || BUSY_PHASES.includes(phase)
               ? phase === 'planning' || (phase === 'queued' && withPlan && !planDocId)
                 ? small(t('build.confirm_plan'))

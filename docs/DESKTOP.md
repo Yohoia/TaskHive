@@ -1,6 +1,36 @@
 # Electron 桌面框架
 
-本地桌面主进程启动同机服务后，把前端加载到 `http://127.0.0.1:4317/app`（新 Expo 前端写好之前是占位页）。`TASKHIVE_PORT` 可改端口；固定端口使前端的 localStorage 设置持续有效。Electron 独立使用 `TaskHive` 用户目录和 `persist:taskhive-local` 分区，不读写原版 Todos 的配置。
+更新于 2026-11-02。本次为文档核对，运行验收沿用上一轮记录；配置保存、实际执行与 OS 投递分别说明。
+
+本地桌面主进程启动同机服务后，把自写 Expo 前端加载到 `http://127.0.0.1:4317/app`，当前已有 43 个路由页面。`TASKHIVE_PORT` 可改端口；固定端口使前端的 localStorage 设置持续有效。Electron 独立使用 `TaskHive` 用户目录和 `persist:taskhive-local` 分区，不读写原版 Todos 的配置。
+
+## Chief 关注与本地通知（2026-11-02）
+
+`packages/types/src/watch.ts` 提取原版 types/index.ts:2297–2340 的事件名与确定性关注 ID。`src/server/followups.ts` 是自写本地调度：按当前数据目录共享，SQLite 保存 todo-watches、followup-cursors、followup-events、notifications；500ms 轮询并在关闭时先停服务，恢复期间遵守备份写入阻止规则。原版原始后端不可得，不声称复用了云端 watch drain。
+
+窄模块来源为 `../todos/desktop/packages/types/src/index.ts:2328–2335`，原 barrel SHA-256 `82e0d2996bc29a1dd16e14a1847d3ca0dab7b487a5d9645ef9a87d271ea12282`，本地 `watch.ts` SHA-256 `c81d7455322a2305f191bbce0229b153a83f31ba9f9f96a61cc0202135a4f5b1`；仅提取事件常量、类型与确定性 ID，追加来源注释，没有恢复原云端调度实现。
+
+自动 Chief 汇报复用 pi 会话，但只注入读取团队状态的工具，并以 reportOnly 阻止通用附件能力；不注入 MCP、密钥或变更工具。发出前记录 claimed，重启不自动重放不确定轮次，原主题消息/通知仍保留。普通用户发起的 Chief 轮次保留原工具权限。
+
+前端复用 Chief 关注页、现有侧栏未读标记和通知设置；新增 `components/settings/LocalNotifications.tsx`。通知正文复用原版 `packages/core/src/markdownExcerpt.ts`，系统通知复用现有白名单 `DesktopBridge.notify`，未引入新 IPC 或 Node 权限。本机包已重建并通过签名检查，包内重启后保留关注/通知并继续只读汇报的测试通过。系统横幅依赖 OS 权限；测试关闭 push，只验本地记录、界面及跳转，不冒充 OS 投递成功。未实现邮件、云推送、应用关闭后的提醒或定时唤醒。
+
+## 本地持久任务队列（2026-11-01）
+
+`src/server/taskQueue.ts` 是本地新增模块，使用现有 SQLite 集合和执行器状态订阅；未恢复或复制原版远程调度后端。退避间隔 2/4/8 秒参照原材料 machine 的 `retry.ts`，有限重试的边界由本地实现定义。配置保存在 `local-runtime/queue-settings`，队列在 `task-queue`。
+
+服务启动恢复等待记录，退出先停定时器和队列再结束执行器；只恢复未发出的轮次，已开始的中断轮次保留失败。工作树准备支持核对原路径和分支后复用；不会重置已有文件。并发计入 Chief、已领取的准备工作、任务轮次与合并保留位，等待不占位。默认全局 4、重试 0；本机登记上限与全局取较小值。本地单服务调度，不提供多进程分布式租约。
+
+界面共用 `settings/TaskQueueSettings.tsx`、`todo/QueueNotice.tsx`，机器页增加并发设置。测试入口为 `tests/integration/task-queue.test.mjs` 和任务桌面流程中的队列检查，本机包已重建，签名检查及 `tests/e2e/smoke-packaged.mjs` 的退出重启/队列保留/计划关口通过；详细结果见 [VALIDATION.md](VALIDATION.md)。
+
+## HTTP MCP 联调与停止（2026-11-01）
+
+继续使用 pi 随包的 `@earendil-works/pi-mcp`，不新增或改写 MCP 库。`src/executor/mcp.ts` 的本地传输适配只在清理时等待在途取消通知（最多 1 秒），避免先关闭 HTTP 连接丢掉通知；`index.ts` 把准备阶段停止信号传给工具发现。HTTP JSON/SSE、会话/协议头、分页、认证、错误与停止的回归在 `tests/integration/mcp-http.test.mjs`。
+
+`tests/e2e/smoke-live.mjs` 是主动运行的联网验收，使用所选现有模型配置快照和隔离临时项目。开发服务与实际本机包都已用 DeepSeek `deepseek-flash` 调用公共 DeepWiki、生成计划并停在确认。包内模式清除开发执行器入口覆盖，确认实际包内 pi/MCP 依赖正常。脚本会使用真实厂商额度，不加入默认测试，参数与边界见 README/VALIDATION。签名检查通过。
+
+## 配置与执行接线的边界
+
+当前可保存多个 Agent 并分别用于规划/执行/审核/Chief，实际运行时只有 pi；外部 CLI 与可选工具授权的实际工具尚未接入。`chiefs.charter` 已进入 Chief 系统提示，`chiefs.compactionModel` 已下发 pi 的压缩钩子；修改在下一次新 Chief 轮次生效，含既有主题与自动汇报。摘要模型故障回退主模型，停止会取消摘要；自动汇报仍只提供只读工具。待办分类见 [VALIDATION.md](VALIDATION.md)。
 
 ## 已复用的原版实现
 
@@ -49,6 +79,7 @@
 | --- | --- |
 | 依赖 `@earendil-works/pi-coding-agent@1.0.0`、`@earendil-works/pi-ai@1.0.0`（npm，MIT，作者 Mario Zechner） | 原版 machine（`@todos-dev/cli@0.1.69`）锁定的同一版本；源码对照 `../todos/pi-runtime-src` |
 | `src/executor/index.ts` | 按原版 machine 的 `buildStepModelRuntime`/`createSession2`/`attachStreamingSession`（`../todos/machine-beautified/machine-dist.js` ~5035/~24942/~5725）自写：内存凭据、逐步注册服务商、关闭扩展/上下文文件/提示模板，事件折叠成 machine 帧；通信改为 fork IPC。阶段 5 起按 runStep ~25120–25188 加入技能、连接与密钥（bash `spawnHook`） |
+| `src/executor/compaction.ts` | 参考原版 machine 的 `compactionTrimExtension`（`machine-dist.js:5176–5237`）自写模型/凭据适配，通过本程序内置的 `session_before_compact` 扩展直接调用已安装 pi 1.0.0 的 `compact()`；分段、摘要生成、重试与检查点继续由 pi 负责，没有复制摘要算法。外部/项目扩展仍关闭；未实现原版额外消息裁剪策略 |
 | `src/executor/skills.ts` | 按原版 `src/lib/skillCache.ts`、`sessionSkills.ts`（machine-dist.js ~4306–4407、~5534–5550）重写：materializeSkills/chmodTree/removeTree/repoSkillDirs/mergeSessionSkills。改动：文件内容随步骤内联而非签名下载；目录按步骤存放、结束即删，不做 7 天缓存 |
 | `src/executor/mcp.ts` | 按原版 `src/lib/mcpTools.ts`、`mcpSpawn.ts`（machine-dist.js ~4827–5010）重写：mcpToolName/connectMcpServers/mcpToolDefinitions/makeMcpTool/closeMcpConnections，工具名、超时（15 s/60 s）、警告与结果文字照原版。改动：原版用 `@modelcontextprotocol/sdk`（machine 依赖 ^1.29.0，取证副本 1.32.2）的 Client；本地改用 pi 1.0.0 已带的 `@earendil-works/pi-mcp@1.0.0`（`McpClient`/`StdioTransport`/`StreamableHttpTransport`），stdio 基础环境照 SDK 的 `getDefaultEnvironment` 白名单；未实现 desktop 独占租约 |
 | 依赖 `@earendil-works/pi-mcp@1.0.0`（MIT） | 不是新增依赖：它是 pi-coding-agent 1.0.0 的依赖，安装在 `node_modules/@earendil-works/pi-coding-agent/node_modules/` 下（未提升）。执行器从 pi-coding-agent 的位置解析它；`tsconfig.json` 的 `paths` 指向其类型声明 |
@@ -68,7 +99,7 @@
 
 `npm run package` → `scripts/package.mjs`：完整构建、生成图标、调用 electron-builder 26.17.0（开发依赖，配置在 package.json 的 `build` 字段）输出 `release/mac-arm64/TaskHive.app`。原版 Todos.app 同样由 electron-builder 打包（包内 `app-update.yml` 与 `ElectronAsarIntegrity`）；本地版不使用原版的 Bundle ID、图标、签名身份和更新源，只做 ad-hoc 签名供本机使用。
 
-## 本阶段可用能力与边界
+## 当前桌面能力与边界
 
 - 本机前端、记忆窗口位置与主题、macOS 原版无边框标题栏、最小 768×600、双按 Cmd/Ctrl+Q 退出。
 - 隔离 preload，关闭 renderer Node 集成和第三方导航的 bridge 权限。只有本地应用主 frame 允许调用 IPC。
@@ -77,15 +108,15 @@
 - 不运行原版 OTA、强制升级、支付、OAuth 或机器隧道；更新状态为 idle。
 - 本地 fork 执行器用于 Chief、Todo、审核与合并冲突轮；机器登记与桌面 machine 状态已接至同一执行器，真实报告握手、活动数量与退出。未接独立 headless daemon 或原版 ~/.tds 登记。
 - 文件夹检查可用；Git 托管推送尚未接入，`localImport.push` 明确失败，不调用原版托管服务。
-- 退出时先中止执行器会话、等待工具进程与结果保存结束，再关闭本地服务器和存储；macOS 关闭窗口后隐藏，Dock 可重开；非 macOS 关闭最后窗口退出。
+- 退出时先停止关注、定时与任务队列派发，再终止执行器并等待工具清理及已在进行的结果写入，最后关闭服务和存储。已开始而被中断的轮次重启后标为失败，未派发队列另行保留；macOS 关闭窗口后隐藏，Dock 可重开，后台任务/关注服务继续运行；Cmd+Q 真正退出后不再调度。非 macOS 关闭最后窗口退出。
 
-依赖：Electron；打包使用 esbuild。模型探测使用运行时原生 fetch，不新增 HTTP 库。主进程输出 `out/main/index.cjs`，preload 输出 `out/preload/index.cjs`，本地服务输出 `out/server/index.js`，前端输出 `out/renderer/`，Next 编译输出 `out/next/`。主进程从 `out/renderer` 读取前端，不依赖 `src/`。
+依赖：Electron；代码构建使用 esbuild、Expo export 和 Next build，应用打包使用 electron-builder。模型探测使用运行时原生 fetch，不新增 HTTP 库。主进程输出 `out/main/index.cjs`，preload 输出 `out/preload/index.cjs`，本地服务输出 `out/server/index.js`，前端输出 `out/renderer/`，Next 编译输出 `out/next/`，生产启动配置在 `out/next-app/`。主进程从 `out/renderer` 读取前端，不依赖 `src/`。
 
 ## 独立审核接线（2026-10-31）
 
 `src/server/taskRuns.ts` 的审核 sink、`workspace.ts` 的临时 detached 检出、`runs.ts` 的准备/清理生命周期均为本地自写适配。依据原版 `types/index.ts:1365`（只读 reviewer，原 Agent 自动修订）、`:3525`（review_requested）、`:4002`（审核选择项）和本地官方文档快照的 `/docs/ai-review`；不声称拥有原云端 sink 源码。窄模块 `packages/types/src/build.ts` 补齐 review kinds、track/rest 与系统消息字段。当前只读工具直接复用 pi SDK，不另写文件读取器。
 
-复用来源校验：原 types barrel SHA-256 `82e0d2996bc29a1dd16e14a1847d3ca0dab7b487a5d9645ef9a87d271ea12282`；本轮补齐后的窄模块 `packages/types/src/build.ts` SHA-256 `754e116d3ce2d0e5a34725d9cebc33a679279075193466c35c8ee89fbb66d035`。本地窄模块含其余已恢复字段和本地类型适配，并非原文件逐字副本。
+复用来源校验：原 types barrel SHA-256 `82e0d2996bc29a1dd16e14a1847d3ca0dab7b487a5d9645ef9a87d271ea12282`；2026-11-01 当前窄模块 `packages/types/src/build.ts` SHA-256 `da2c3665f652db96ea61da7a4fe32b382dbd8bc9c6a665105ae3c763a36dadf0`（已含后续阶段 5 字段）。本地窄模块含其余已恢复字段和本地类型适配，并非原文件逐字副本。
 
 ## 合并冲突接线（2026-10-31）
 
@@ -102,3 +133,26 @@
 packages/types/src/question.ts 基于 types/index.ts:2092–2100、2490–2505、3442、3487–3495 和 web module 729 的共享行为，原 barrel SHA-256 仍为 82e0d2996bc29a1dd16e14a1847d3ca0dab7b487a5d9645ef9a87d271ea12282；新窄模块 SHA-256 为 db114cfd8d20a793567e71bee8394fca7b71cdb0d42c824c3949e0e2de34d61e。类型/引用函数按证据提取，格式化/选择助手按构建行为重建，并非恢复原 TSX。
 
 questions.ts、QuestionCard.tsx 为自写本地适配；DocumentCard.tsx 从原 BuildConversation 现有实现抽出供 Chief 共用，不复制另一套卡片。执行器继续复用 @earendil-works/pi-agent-core 1.0.0 已有的 terminate/sequential 结果与 abort 控制，不重写 agent loop、等待调度或模型 SDK。ask_user 的成功结果通过现有 IPC remote tools 返回 endTurn，停止发生在工具执行完成之后，用户答案开启新的 pi 轮次。未增加依赖或改变 Electron/preload 权限。
+
+## 启动、数据目录与包内运行
+
+- 产品根目录分别运行 `npm install`、`npm --prefix src/renderer install`；`npm run dev` 构建后启动，`npm start` 只启动已有构建。缺少 renderer 依赖时构建脚本只拷贝 public 资源，不能视为可用的前端构建。
+- 默认端口 4317；桌面开发版与打包版使用相同应用名、单实例锁、数据位置与端口，需先退出另一实例。用 `TASKHIVE_PORT` 改端口，`TASKHIVE_USER_DATA` 隔离整个 Electron 用户目录，`TASKHIVE_DATA_DIR` 可单独指定服务数据目录。
+- macOS 默认 Electron 用户目录为 `~/Library/Application Support/TaskHive`，业务数据在其 `data/`；浏览器偏好/窗口状态在用户目录内。无窗口的 `npm run server` 默认数据目录为工程 `.data/`，也支持 `TASKHIVE_DATA_DIR`。更换 origin/端口会改变浏览器 localStorage 所属来源。
+- `npm run package` 仅支持 macOS，输出 `release/mac-arm64/TaskHive.app`，使用系统 qlmanage/sips/iconutil 生成图标。包内生产路径为 `out/` 与生产依赖，不读 `src/`；不用 asar，供执行器 ESM/wasm 使用真实路径。Next 生产配置由构建生成，并固定 output trace 根以适配项目目录外启动。
+- 当前包为 macOS 13+ / Apple Silicon、ad-hoc 签名，未做 Developer ID 公证、Intel/Windows/Linux 或升级卸载验收。若系统拦截，可在系统设置的隐私与安全性中允许。仅供本机个人学习，不发布；详细包内验收见 VALIDATION.md。包体约 1.1 GB，尚未裁剪。
+- 备份入口在设置 → 通用 → 数据。密码至少 10 字符，文件加密保存；恢复先验证再暂存，重启时替换业务数据目录，原目录保留安全副本。Electron 自动重启，独立服务返回 `restart_required` 后需手动重启。备份不含绑定仓库与 worktree，重建依赖现存仓库和分支。
+
+## 阶段 5 其余模块的来源
+
+`src/server/schedules.ts` 依原版定时请求/类型重建本地分钟扫描器；`memory.ts` 依原版常量和工具规格实现 SQLite 条目与版本，未复用原版 `_agents` Git 存储；`cards.ts`/`restore.ts` 依原版卡片与恢复契约实现本地行为。附件、仓库浏览与执行器能力的来源已列于上表，原版云端对应实现未取得。备份是 TaskHive 自有设计。库替换、确认卡、Chief 回退以及后续队列/MCP/关注通知的运行证据见 VALIDATION.md。
+
+
+## Markdown、头像与 Chief 回退补齐（2026-11-01）
+
+- `react-native-marked@8.3.3` / `marked@18.1.2`（MIT）：原版模块 1311 使用同一组库，原版包版本未恢复。`SpecMarkdown.tsx` 继承其 Renderer，GFM 解析交给库；任务 sentinel 按模块 698 的算法、复用既有 findTaskMarkers，引用与附件复用现有组件，禁止可执行 URL，HTML 作为文字处理；表格适配正文列宽。
+- `@dicebear/core@9.4.2` / `@dicebear/collection@9.4.2`：按模块 1084 使用十种原版风格、128px、actor id seed、avatarFraming 和几何精度替换，在 `lib/avatars.ts` 缓存 SVG，AgentAvatar 用 react-native-svg 显示。保留 npm 包与头像风格自身的许可/来源信息；不声称原版版本号相同。
+- `cards.ts` 补全 delete_skills/delete_mcp_servers/delete_providers/delete_topics，读列表与卡片路由自写，条目形状/翻译/前端导航按 ConfirmCard 模块 1398；删除授权与主题清理复用 resources.ts，与直接页面删除共用逻辑。
+- Chief 回退复用已有 `/conversations/:id/restore` 与 pi 会话叶子截断机制；没有复制原版云端恢复实现。消息叶子、旧历史按时间戳定位、`pendingRestore` 原子文件替换、跨窗口事件与“保留已执行资源操作”的界面提示为本地扩展。
+
+本机包验证入口：先 `npm run package`，再 `node tests/e2e/smoke-packaged.mjs`。后者启动真实 `.app` 二进制，用临时用户目录验证包内 API、前端资源与当前构建一致、pi Chief 执行、会话回退和新增删除确认卡，结束后关闭测试实例并清理数据。

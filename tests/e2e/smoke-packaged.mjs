@@ -1,0 +1,91 @@
+// macOS local package smoke: run the actual app binary with isolated data, exercise the packaged
+// executor and Chief rewind/confirm routes, and compare shipped renderer assets with the build.
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import { createServer } from 'node:net';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { modelServer } from '../integration/task-model.mjs';
+const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+const app = join(root, 'release/mac-arm64/TaskHive.app/Contents');
+const data = mkdtempSync(join(tmpdir(), 'taskhive-packaged-gaps-'));
+const seen = []; const model = modelServer(seen); let child; let childStopped;
+const listen = server => new Promise((ok, fail) => { server.once('error', fail); server.listen(0, '127.0.0.1', () => ok(server.address().port)); });
+const until = async (fn, label) => { for (let n = 0; n < 400; n++) { if (await fn()) return; await new Promise(ok => setTimeout(ok, 50)); } throw new Error(`Timed out: ${label}`); };
+try {
+  const probe = createServer(); const port = await listen(probe); await new Promise(ok => probe.close(ok));
+  const modelPort = await listen(model); const base = `http://127.0.0.1:${port}`;
+  const launch = () => {
+    child = spawn(join(app, 'MacOS/TaskHive'), [], { env: { ...process.env, TASKHIVE_USER_DATA: join(data, 'desktop'), TASKHIVE_DATA_DIR: join(data, 'data'), TASKHIVE_PORT: String(port) }, stdio: 'ignore' });
+    childStopped = new Promise(ok => child.once('exit', ok));
+  };
+  launch();
+  const call = async (path, method = 'GET', body) => { const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); const value = await res.json(); assert.ok(res.ok, `${path}: ${res.status} ${JSON.stringify(value)}`); return value; };
+  await until(async () => { if (child.exitCode != null) throw new Error('Packaged app exited before startup'); try { return (await call('/api/auth/session')).esUserId; } catch { return false; } }, 'package startup');
+  assert.equal((await fetch(base + '/app')).status, 200);
+  await call('/api/user/me', 'PATCH', { notificationPrefs: { push: false } });
+  const shipped = join(app, 'Resources/app/out/renderer');
+  assert.deepEqual(readFileSync(join(shipped, 'index.html')), readFileSync(join(root, 'out/renderer/index.html')));
+  for (const file of readdirSync(join(root, 'out/renderer/_expo/static/js/web'))) assert.deepEqual(readFileSync(join(shipped, '_expo/static/js/web', file)), readFileSync(join(root, 'out/renderer/_expo/static/js/web', file)));
+  await call('/api/teams/team-local/providers', 'POST', { kind: 'custom', providerId: 'fixture', label: 'Fixture', baseUrl: `http://127.0.0.1:${modelPort}/v1`, api: 'openai-completions', apiKey: 'local-test', models: [{ id: 'task-model' }] });
+  const agent = await call('/api/teams/team-local/agents', 'POST', { displayName: 'Package tester', provider: 'fixture', modelId: 'task-model' });
+  await call('/api/teams/team-local/chief', 'PATCH', { agent: { agentId: agent.id } });
+  const { thread } = await call('/api/teams/team-local/chief/threads', 'POST');
+  const messages = () => call(`/api/conversations/${thread.id}/messages`);
+  const say = async (content, clientMessageId) => { const turn = await call(`/api/teams/team-local/chief/threads/${thread.id}/steps`, 'POST', { content, clientMessageId }); await until(async () => !(await messages()).activeRun, 'Chief settles'); return turn; };
+  await say('Package kept baseline', 'baseline'); await say('Package discarded context', 'discard');
+  assert.equal((await call(`/api/conversations/${thread.id}/restore`, 'POST', { toMessageId: `${thread.id}:discard` })).restored, true);
+  await say('Package history probe', 'probe');
+  const text = JSON.stringify(seen.at(-1).messages); assert.match(text, /Package kept baseline/); assert.doesNotMatch(text, /Package discarded context/);
+  const skill = await call('/api/skills', 'POST', { teamId: 'team-local', name: 'Packaged disposable skill', files: [{ name: 'SKILL.md', content: '# Fixture' }] });
+  const proposal = await say(`card fixture: delete_skills ${JSON.stringify({ skillIds: [skill.id] })}`, 'delete-skill');
+  const reply = (await messages()).messages.find(m => m.id === proposal.runId); const docId = /\(doc:([^)]*)\)/.exec(reply.content)?.[1]; assert.ok(docId);
+  await call(`/api/documents/${docId}/decision`, 'POST', { decision: 'confirm' });
+  assert.ok(!(await call('/api/skills?teamId=team-local')).some(s => s.id === skill.id));
+  // Exercise the actual packaged server's queue persistence across process restart.
+  const repo = join(data, 'repo'); mkdirSync(repo);
+  const git = args => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  git(['init', '-b', 'main']); writeFileSync(join(repo, 'README.md'), '# Fixture\n'); git(['add', '.']);
+  git(['-c', 'user.name=Test', '-c', 'user.email=test@local', 'commit', '-m', 'initial']);
+  const initial = git(['rev-parse', 'HEAD']);
+  await call('/api/projects/project-local/repository', 'POST', { localPath: repo });
+  await call('/api/local/task-queue/settings', 'PATCH', { maxConcurrentTasks: 1, maxRetries: 2, paused: true });
+  const todo = await call('/api/projects/project-local/todos', 'POST', { title: 'Packaged queue', assignment: { build: { agentId: agent.id } } });
+  await call(`/api/todos/${todo.id}`, 'PATCH', { assignment: { build: { agentId: agent.id } } });
+  const { buildIds: [buildId] } = await call('/api/projects/project-local/builds', 'POST', { todoIds: [todo.id], withPlan: true });
+  assert.equal((await call(`/api/builds/${buildId}`)).runs.length, 0);
+  child.kill('SIGTERM'); await childStopped; launch();
+  await until(async () => { try { return (await call('/api/auth/session')).esUserId; } catch { return false; } }, 'restarted package');
+  assert.deepEqual(await call('/api/local/task-queue/settings'), { maxConcurrentTasks: 1, maxRetries: 2, paused: true });
+  assert.equal((await call(`/api/builds/${buildId}`)).queue.status, 'waiting');
+  await call('/api/local/task-queue/settings', 'PATCH', { paused: false });
+  await until(async () => (await call(`/api/todos/${todo.id}`)).phase === 'confirm', 'packaged queue plan gate');
+  assert.deepEqual((await call(`/api/builds/${buildId}`)).runs.map(r => r.phase), ['plan']);
+  assert.equal(git(['rev-parse', 'HEAD']), initial);
+  // A pending watched update also survives a real packaged-process restart.
+  await call('/api/teams/team-local/chief', 'PATCH', { agent: null });
+  await call(`/api/teams/team-local/chief/threads/${thread.id}/watches`, 'POST', { todoId: todo.id, wakeOn: ['gate'] });
+  await call(`/api/builds/${buildId}/steps`, 'POST', { action: 'revision', side: 'plan', feedback: 'Refine verification for watched package acceptance.' });
+  await until(async () => { const m = await messages(); return m.messages.some(row => row.watchNotice) && (await call(`/api/todos/${todo.id}`)).phase === 'confirm'; }, 'packaged watch notice persists before model delivery');
+  const watchNotices = (await messages()).messages.filter(m => m.watchNotice).map(m => m.id);
+  child.kill('SIGTERM'); await childStopped; launch();
+  await until(async () => { try { return (await call('/api/auth/session')).esUserId; } catch { return false; } }, 'package watch restart');
+  assert.deepEqual((await messages()).messages.filter(m => m.watchNotice).map(m => m.id), watchNotices);
+  assert.equal((await call(`/api/teams/team-local/chief/threads/${thread.id}/watches`)).todos.length, 1);
+  await call('/api/teams/team-local/chief', 'PATCH', { agent: { agentId: agent.id } });
+  await until(async () => { const m = await messages(); return m.messages.some(row => row.automatic) && !m.activeRun; }, 'packaged watch report resumes');
+  assert.deepEqual((await call(`/api/builds/${buildId}`)).runs.map(r => r.phase), ['plan', 'plan_revision']);
+  await call('/api/teams/team-local/notifications', 'PATCH', { threadId: thread.id });
+  assert.ok(!(await call('/api/teams/team-local/notifications')).unreadThreadIds.includes(thread.id));
+  await call(`/api/teams/team-local/chief/threads/${thread.id}/watches`, 'DELETE', { todoId: todo.id });
+  assert.equal((await call(`/api/teams/team-local/chief/threads/${thread.id}/watches`)).todos.length, 0);
+  assert.equal(git(['rev-parse', 'HEAD']), initial);
+  child.kill('SIGTERM'); await childStopped;
+  console.log('PASS: packaged binary/assets, pi Chief, rewind/card, queue restart and durable watch/notification delivery');
+} finally {
+  if (child && child.exitCode == null && child.signalCode == null) child.kill('SIGTERM');
+  if (childStopped) await childStopped;
+  model.closeAllConnections(); await new Promise(ok => model.close(ok)); rmSync(data, { recursive: true, force: true });
+}

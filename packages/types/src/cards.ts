@@ -24,8 +24,8 @@ export function parseInputPayload(content: string): InputPayload | null {
 }
 export type CardDecision = 'confirmed' | 'cancelled' | 'submitted';
 export const cardDecisionOf = (doc: { answer?: { chosen: string[] }[] }): CardDecision | null => (doc.answer?.[0]?.chosen[0] as CardDecision | undefined) ?? null;
-// The local server's confirm/input actions (a subset of the original's, see docs/API-CONTRACTS.md).
-export const LOCAL_CONFIRM_ACTIONS = ['delete_todos', 'delete_agents', 'delete_secrets'] as const;
+// The local server's confirm/input actions (the original confirm actions and a subset of input actions, see docs/API-CONTRACTS.md).
+export const LOCAL_CONFIRM_ACTIONS = ['delete_todos', 'delete_agents', 'delete_secrets', 'delete_skills', 'delete_mcp_servers', 'delete_providers', 'delete_topics'] as const;
 export const LOCAL_INPUT_ACTIONS = ['set_secret', 'update_team'] as const;
 export const TEAM_SECRET_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const TEAM_SECRET_MAX_PER_TEAM = 50;

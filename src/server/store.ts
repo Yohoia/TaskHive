@@ -94,6 +94,8 @@ export function initializeStore(dataDir: string): Store {
     for (const todo of store.list<Document>('todos')) {
       if (!['queued', 'planning', 'building', 'plan_reviewing', 'implement_reviewing'].includes(String(todo.phase))) continue;
       const build = todo.latestBuildId ? store.get<Document>('builds', String(todo.latestBuildId)) : undefined;
+      const pending = store.list<Document>('task-queue').find(job => job.buildId === build?.id && ['waiting', 'claimed'].includes(String(job.status)));
+      if (todo.phase === 'queued' && pending && Array.isArray(build?.runs) && build.runs.length === pending.expectedRuns) continue;
       if (build && !build.errorMessage) store.put('builds', { ...build, errorMessage: message, updatedAt: now, v: Number(build.v ?? 0) + 1 });
       const phase = todo.phase === 'plan_reviewing' ? 'confirm' : todo.phase === 'implement_reviewing' ? 'review' : 'failed';
       store.put('todos', { ...todo, phase, phaseAt: now, updatedAt: now, v: Number(todo.v ?? 0) + 1,

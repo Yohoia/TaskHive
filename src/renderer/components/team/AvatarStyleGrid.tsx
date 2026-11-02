@@ -1,7 +1,6 @@
 // Agent avatar style picker (original AvatarStyleGrid, entry module 1608): one 48px tile per
 // AVATAR_STYLES entry previewing that style for a fixed seed, the picked one ringed with a check
-// badge. Without the DiceBear renderer locally the tiles share a plate, so each carries its style
-// id underneath.
+// badge. Each preview is rendered locally with the same DiceBear collection as agent faces.
 import { Pressable, Text, View } from 'react-native';
 import { AVATAR_STYLES } from '../../../../packages/types/src/avatar';
 import { Icon } from '../icons';
@@ -19,7 +18,8 @@ export function AvatarStyleGrid({ value, seed, name, disabled, onChange }: {
             <Pressable
               accessibilityRole="radio"
               accessibilityLabel={style}
-              accessibilityState={{ selected, disabled }}
+              accessibilityState={{ checked: selected, disabled }}
+              aria-checked={selected}
               disabled={disabled}
               onPress={() => onChange(style)}
               className={`h-12 w-12 items-center justify-center rounded-xl border ${selected ? 'border-indigo-500' : 'border-line'} ${disabled ? 'opacity-70' : 'active:bg-surface-secondary'}`}

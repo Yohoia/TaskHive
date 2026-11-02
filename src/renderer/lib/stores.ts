@@ -210,6 +210,9 @@ function handleTeamEvent(teamId: string, event: StreamEvent): void {
     case 'member_delete':
       membersStore.set(rows => rows.filter(row => row.actorId !== event.actorId));
       break;
+    case 'chief_thread_delete':
+      threadsStore.set(rows => rows.filter(row => row.id !== event.threadId));
+      break;
     case 'chief_thread':
       threadsStore.set(rows => upsertById(rows, event.doc as unknown as ChiefThread).sort((a, b) => b.updatedAt - a.updatedAt));
       break;
@@ -403,6 +406,7 @@ export interface SteerMessage {
   reason?: string
 }
 export interface MessagesResponse {
+  restoreMessageIds?: string[]
   messages: ChatMessage[]
   chips?: ChipRefs
   historyEpoch: number
@@ -437,7 +441,7 @@ export interface ChiefConfig {
   charter: string
   agent: { agentId: string; thinkingLevel?: string | null } | null
   machineId: string | null
-  compactionModel: string | null
+  compactionModel: { provider: string; modelId: string } | null
 }
 export interface ChiefResponse { chief: ChiefConfig; agentActor: AgentActor | null; watches: unknown[]; wakes: unknown[] }
 export async function fetchChief(teamId: string): Promise<ChiefResponse | null> {

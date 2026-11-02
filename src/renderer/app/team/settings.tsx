@@ -10,7 +10,7 @@ import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { PageShell } from '../../components/PageShell';
 import { Button, ListRow, Tabs, useTabParam } from '../../components/ui';
 import { Icon, type IconName } from '../../components/icons';
-import { CopyIconButton, ErrorNotice, IconButton, InfoList, InfoRow, LocalNote } from '../../components/settings/rows';
+import { CopyIconButton, ErrorNotice, IconButton, InfoList, InfoRow } from '../../components/settings/rows';
 import { AvatarStyleGrid } from '../../components/team/AvatarStyleGrid';
 import { TeamMembers } from '../../components/team/TeamMembers';
 import { DEFAULT_AVATAR_STYLE } from '../../../../packages/types/src/avatar';
@@ -154,7 +154,6 @@ function GeneralTab({ team, onError }: { team: Team; onError: (message: string |
             onChange={style => void saveStyle(style)}
           />
         </View>
-        <LocalNote>{t('team_avatar_local')}</LocalNote>
       </View>
     </View>
   );

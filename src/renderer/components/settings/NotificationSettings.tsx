@@ -13,6 +13,7 @@ import { useStore } from '../../lib/store';
 import { localizeApiError } from '../../lib/apiErrors';
 import { toast } from '../../lib/toast';
 import { useT, type TKey } from '../../lib/i18n';
+import { LocalNotifications } from './LocalNotifications';
 
 const LABELS: Record<NotificationKey, TKey> = {
   push: 'profile.notifications',
@@ -63,6 +64,7 @@ export function NotificationSettings() {
         ))}
       </InfoList>
       <LocalNote>{t('settings_notifications_local')}</LocalNote>
+      <LocalNotifications />
     </View>
   );
 }

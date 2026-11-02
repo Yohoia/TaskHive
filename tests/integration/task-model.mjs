@@ -24,6 +24,10 @@ export function modelServer(seen, options = {}) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const frame = (delta, finish = null) => res.write(`data: ${JSON.stringify({ id: 'test', object: 'chat.completion.chunk', created: 1, model: 'task-model', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
       frame({ role: 'assistant' });
+      if (userText.startsWith('Automatic watched-task update.')) {
+        const ref = /\[#\d+\]\(todo:[^)]+\)/.exec(userText)?.[0] ?? '';
+        frame({ content: `关注任务已更新，仍待人工确认。 ${ref}` }); frame({}, 'stop'); res.end('data: [DONE]\n\n'); return;
+      }
       if (questionFixture && body.tools.some(t => t.function.name === 'ask_user')) {
         const questions = [
           { question: '选择存储方式？', header: '存储', options: [{ label: 'SQLite', description: '适合本机使用（推荐）' }, { label: 'PostgreSQL' }] },

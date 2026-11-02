@@ -22,6 +22,7 @@ import type { RemoteToolDef } from '../shared/executor';
 import { createSchedule, deleteSchedule, deleteTodoSchedules, listSchedules, updateSchedule, validTimeZone, zonedTime } from './schedules';
 import { MAX_SCHEDULES_PER_TEAM } from '../../packages/types/src/schedule';
 import { memoryCounts } from './memory';
+import { watchTodo, unwatchTodo, watchViews } from './followups';
 
 type Row = { id: string; [key: string]: any };
 type Body = Record<string, any>;
@@ -46,7 +47,8 @@ const CHIEF_PROMPT = [
   '- When the user asks for independent review, run_review invites the named reviewer at the confirm/review gate. Its critique triggers one producer revision, then waits for the user again. Never request another round on your own; do not claim it finished until conversation shows the completed round.',
   // llms-full.txt "Schedules" › "You can also tell Chief in plain words", "Chief" › "Scheduling in plain words".
   '- Scheduling: when the user asks for a recurring or one-time run ("every morning at eight", "tonight at 20:00"), set the rule with schedule_todo on the spot and confirm what you saved, including the next run it reports; remove one with unschedule_todo. Only schedule what the user explicitly asked for; if a schedule is your own idea, ask first. Times are the user\'s wall clock in their timezone. Each firing starts a fresh direct build that stops at review for the owner.',
-  'Not available in this local build: merging from this conversation, GitHub, connections and model providers (secrets go through set_secret / delete_secrets cards), remote machines, watches and timed wake-ups (a scheduled run does not report back to this conversation; read it with conversation), creating projects or agents. When asked for one, say so plainly and point to what the user can do in the app; never claim it happened.',
+  'Tasks you create or dispatch are watched in this topic. watch_todos subscribes explicitly; unwatch_todos stops it. Gate, failure and terminal updates are saved in this topic; automatic follow-ups only read and report, never approve or change work. Scheduled tasks keep their watches across runs.',
+  'Not available in this local build: merging from this conversation, GitHub, connections and model providers (secrets go through set_secret / delete_secrets cards), remote machines and timed wake-ups, creating projects or agents. When asked for one, say so plainly and point to what the user can do in the app; never claim it happened.',
   'Answer in the language the user writes in.',
 ].join('\n');
 
@@ -71,6 +73,9 @@ const read = (name: string, label: string, description: string, parameters: Body
 const write = (name: string, label: string, description: string, parameters: Body): RemoteToolDef => ({ name, label, description, parameters });
 
 export const CHIEF_TOOL_DEFS: RemoteToolDef[] = [
+  read('watches', 'Watched tasks', 'List tasks watched by this topic.', object({})),
+  write('watch_todos', 'Watch tasks', 'Watch task gates/failures and completion in this topic; no task starts.', object({ todoIds, reason: str('Why to follow these tasks.'), wakeOn: { type: 'array', items: { type: 'string', enum: ['gate', 'done', 'merged', 'closed'] } } }, ['todoIds'])),
+  write('unwatch_todos', 'Unwatch tasks', 'Stop watching tasks in this topic.', object({ todoIds }, ['todoIds'])),
   read('projects', 'Projects', 'List the team\'s projects: projectId, name, bound local Git repository, default branch and open todo count.', object({})),
   read('todos', 'Todos', 'Without id: list todos grouped by project (active ones by default). With id: read one todo in full — phase, assigned agent, latest build, full spec.', object({
     id: str('Read this todo in full.'),
@@ -195,6 +200,7 @@ function idList(p: Body, key = 'todoIds'): string[] {
 }
 
 export interface ChiefContext {
+  threadId?: string;
   teamId: string;
   // The chief's own id: the create_todo source (Todo.sourceBuildId, index.ts:1847) its caps count.
   chiefId: string;
@@ -233,6 +239,9 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
   }).join('\n');
 
   const tools: Record<string, (p: Body) => string | Promise<string>> = {
+    watches() { return JSON.stringify(watchViews(teamId, ctx.threadId)); },
+    watch_todos(p) { if (!ctx.threadId) throw new Error('No topic selected'); return each(idList(p), todo => { watchTodo(teamId, ctx.threadId!, todo.id, p.reason, p.wakeOn); return 'watching in this topic'; }); },
+    unwatch_todos(p) { if (!ctx.threadId) throw new Error('No topic selected'); return each(idList(p), todo => { unwatchTodo(teamId, ctx.threadId!, todo.id); return 'watch removed from this topic'; }); },
     projects() {
       const list = teamRows('projects').sort((a, b) => a.createdAt - b.createdAt);
       if (!list.length) return 'This team has no projects yet; the user creates one in the app (New project).';
@@ -288,6 +297,7 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
       if (mine.filter(todo => now - todo.createdAt < 86400000).length >= ACCOUNT_TODO_DAILY_CAP) throw new Error(`Not created: the chief may create ${ACCOUNT_TODO_DAILY_CAP} todos per 24 hours.`);
       if (rows('todos').filter(todo => todo.projectId === project.id && !CLOSED.includes(todo.phase)).length >= MAX_OPEN_TODOS_PER_PROJECT) throw new Error(`Not created: ${projectRef(project)} already holds ${MAX_OPEN_TODOS_PER_PROJECT} open todos.`);
       const todo = createTodo(project, { title, spec }, { createdBy: ctx.agent.id, ownerId: ctx.user.id, sourceBuildId: ctx.chiefId }, publish);
+      if (ctx.threadId) watchTodo(teamId, ctx.threadId, todo.id, 'Created in this topic', undefined, true);
       return `Created ${todoRef(todo)} "${todo.title}" in ${projectRef(project)} (todoId: ${todo.id}, phase: todo). Nothing is running; run_builds starts it when the user asks.`;
     },
 
@@ -316,8 +326,9 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
         let todo: Row | undefined;
         try {
           todo = todoIn(raw.todoId);
+          if (ctx.threadId) watchTodo(teamId, ctx.threadId, todo.id, opts.reason ?? 'Dispatched in this topic', undefined, true);
           if (opts.withChecklist === true) throw new Error('verification checklists (withChecklist) are not available in this local build; run it without');
-          if (opts.machineId) selectMachine(teamId, opts.machineId, todo.latestBuildId);
+          if (opts.machineId) selectMachine(teamId, opts.machineId, todo.latestBuildId, 1, true);
           if (opts.presetId) throw new Error('saved run configurations (presetId) are not available locally; pass agentId and thinkingLevel instead');
           if (todo.phase === 'confirm') throw new Error('its plan waits at the confirm gate; confirm_builds approves it, message_todo revises it');
           if (BUSY_TODO_PHASES.includes(todo.phase)) throw new Error(`it is already running (${todo.phase}); cancel_builds stops it`);
@@ -327,8 +338,8 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
             // Each turn re-resolves its agent from the todo's assignment (index.ts:2457), so a named agent is saved first.
             if (selection) updateTodo(todo, { assignment: { build: selection } }, publish);
             try {
-              const { runId } = postBuildStep(todo.latestBuildId, { action: 'retry' }, publish, by);
-              lines.push(`- ${todoRef(todo)}: continued its failed turn in place (build ${todo.latestBuildId}, run ${runId})`); started++;
+              const result = postBuildStep(todo.latestBuildId, { action: 'retry' }, publish, by);
+              lines.push(`- ${todoRef(todo)}: ${result.queued ? 'queued continuation of' : 'continued'} its failed turn in place (build ${todo.latestBuildId}, run ${result.runId})`); started++;
               continue;
             } catch (error) { if (!(error instanceof RunError && error.message === 'nothing_to_retry')) throw error; }
           }
@@ -341,7 +352,7 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
         try {
           const { buildIds } = await startBuilds(project, { todoIds: group.todoIds, withPlan: group.withPlan, reusePlan: group.reusePlan, withChecklist: false, ...(group.machineId ? { machineId: group.machineId } : {}), ...(group.agent ? { assignment: { build: group.agent } } : {}) }, publish, by);
           const how = group.reusePlan ? 'reusing the previous plan; it waits at the confirm gate' : group.withPlan ? 'planning first; it stops at the confirm gate for approval' : 'building directly; it stops at review';
-          group.todoIds.forEach((id, index) => lines.push(`- ${todoRef(byId.get(id)!)}: started build ${buildIds[index]}, ${how}`));
+          group.todoIds.forEach((id, index) => lines.push(`- ${todoRef(byId.get(id)!)}: started build ${buildIds[index]}, ${how}; accepted into the persistent queue, awaiting dispatch`));
           started += buildIds.length;
         } catch (error) { for (const id of group.todoIds) lines.push(`- ${todoRef(byId.get(id)!)}: not started — ${reason(error, byId.get(id))}`); }
       }
@@ -353,8 +364,8 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
         // confirm_builds is the todo owner's (llms-full.txt, MCP confirm_builds).
         if (todo.ownerId !== ctx.user.id) throw new Error('only its owner can confirm its plan');
         if (!todo.latestBuildId) throw new Error('it has no build yet; run_builds with withPlan starts one');
-        const { runId } = postBuildStep(todo.latestBuildId, { action: 'confirm' }, publish, by);
-        return `plan confirmed; implementation started (run ${runId})`;
+        const result = postBuildStep(todo.latestBuildId, { action: 'confirm' }, publish, by);
+        return `plan confirmed; implementation ${result.queued ? 'queued' : 'started'} (run ${result.runId})`;
       });
     },
 
@@ -363,17 +374,16 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
       if (!todo.latestBuildId) throw new Error('it has no build to review');
       if (requestedReviews.has(todo.id)) throw new Error('a review was already requested for this todo in this conversation turn; wait for the user before requesting another round');
       const selected = agentFor(todo, { agentId: reqString(p, 'agentId'), thinkingLevel: optString(p, 'thinkingLevel') });
-      const { runId } = postBuildStep(todo.latestBuildId, { action: 'review', agentId: selected!.agentId, thinkingLevel: selected!.thinkingLevel,
+      const { runId, queued } = postBuildStep(todo.latestBuildId, { action: 'review', agentId: selected!.agentId, thinkingLevel: selected!.thinkingLevel,
         note: optString(p, 'note', 800), machineId: optString(p, 'machineId') }, publish, by);
       requestedReviews.add(todo.id);
-      return `${todoRef(todo)}: independent review started (run ${runId}); one producer revision follows a successful critique, then the todo waits at its human gate. Read conversation for the outcome.`;
+      return `${todoRef(todo)}: independent review ${queued ? 'queued' : 'started'} (run ${runId}); one producer revision follows a successful critique, then the todo waits at its human gate. Read conversation for the outcome.`;
     },
 
     cancel_builds(p) {
       const discard = optBool(p, 'discard') ?? false;
       return each(idList(p), todo => {
-        // local: queued lasts only while the worktree is created, before any turn exists to stop.
-        if (todo.phase === 'queued') throw new Error('it is still preparing its worktree; try again in a moment');
+        if (todo.phase === 'queued' && todo.latestBuildId) { cancelBuildStep(todo.latestBuildId, null, false, by, publish); return 'cancelled its queued request; no new turn will start'; }
         const run = todo.latestBuildId ? activeRunOf(todo.latestBuildId) : null;
         if (!run) throw new Error(`nothing is running (phase ${todo.phase})`);
         cancelBuildStep(todo.latestBuildId, null, discard, by, publish);
@@ -428,6 +438,7 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
       const agentId = optString(p, 'agentId', 200);
       body.agent = agentId ? agentFor(todo, { agentId, thinkingLevel: optString(p, 'thinkingLevel', 20) }) : existing?.agent ?? null;
       const row = existing ? updateSchedule(existing.id, body, ctx.user.id, publish) : createSchedule({ ...body, todoId: todo.id }, ctx.user.id, publish);
+      if (ctx.threadId) watchTodo(teamId, ctx.threadId, todo.id, 'Scheduled in this topic', undefined, true);
       return `${existing ? 'Updated' : 'Scheduled'} ${scheduleLine(row)}\nEach firing starts a fresh direct build that stops at review for the owner.`;
     },
 

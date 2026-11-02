@@ -9,7 +9,7 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { api } from '../../lib/api';
-import { subscribeTeamEvents } from '../../lib/stores';
+import { loadThreads, selectThread, subscribeTeamEvents } from '../../lib/stores';
 import { useT, type TKey } from '../../lib/i18n';
 import { localizeApiError } from '../../lib/apiErrors';
 import { toast } from '../../lib/toast';
@@ -65,7 +65,11 @@ export function ConfirmCard({ id, conversationId, turnBusy, superseded }: CardPr
   const status = chosen ? chosen === 'confirmed' ? t(one ? k('confirmed') : k('confirmed_plural'), { count: payload.items.length }) : t('confirm.cancelled') : expired ? t('confirm.expired') : null;
   const open = (item: ConfirmItem) => payload.action === 'delete_agents' ? () => router.push({ pathname: '/resources/agents/[id]', params: { id: item.id } })
     : payload.action === 'delete_todos' && chosen !== 'confirmed' ? () => router.push({ pathname: '/todo/[id]', params: { id: item.id } })
-    : payload.action === 'delete_secrets' ? () => router.push('/resources/secrets') : undefined;
+    : payload.action === 'delete_secrets' ? () => router.push('/resources/secrets')
+    : payload.action === 'delete_skills' ? () => router.push({ pathname: '/resources/skills/[id]', params: { id: item.id } })
+    : payload.action === 'delete_mcp_servers' ? () => router.push('/resources/connections')
+    : payload.action === 'delete_providers' ? () => router.push('/resources/providers')
+    : payload.action === 'delete_topics' && !chosen ? () => selectThread(item.id) : undefined;
   const decide = async (decision: 'confirm' | 'cancel') => {
     if (!enabled || busy) return;
     setBusy(decision);
@@ -82,6 +86,7 @@ export function ConfirmCard({ id, conversationId, turnBusy, superseded }: CardPr
         if (note) toast.error(note);
         outcome = [done.length ? t(done.length === 1 ? k('result') : k('result_plural'), { names: names(done), count: done.length }) : '', note].filter(Boolean).join(' ');
       }
+      if (payload.action === 'delete_topics') await loadThreads(doc.teamId);
       await postChiefStep(doc, outcome);
     } catch (e) { toast.error(localizeApiError(t, e)); }
     finally { setBusy(null); }

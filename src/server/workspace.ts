@@ -67,8 +67,24 @@ export async function createWorkspace(dataDir: string, buildId: string, localPat
   await mkdir(root, { recursive: true, mode: 0o700 });
   const worktreePath = join(root, buildId);
   const branch = `taskhive/${buildId}`;
+  if (existsSync(worktreePath)) {
+    // Restart during queue preparation: reuse only this build's verified worktree, never reset it.
+    const top = (await git(worktreePath, ['rev-parse', '--show-toplevel'])).trim();
+    if (await realpath(top) !== await realpath(worktreePath) || (await git(worktreePath, ['symbolic-ref', '-q', 'HEAD'])).trim() !== `refs/heads/${branch}`) throw new RunError(409, 'workspace_mismatch');
+    const head = (await git(worktreePath, ['rev-parse', 'HEAD'])).trim();
+    return { worktreePath, branch, baseSha: head, headSha: head, repositoryPath: repo.localPath, defaultBranch };
+  }
   await git(repo.localPath, ['worktree', 'add', '-q', '-b', branch, worktreePath, baseSha]);
   return { worktreePath, branch, baseSha, headSha: baseSha, repositoryPath: repo.localPath, defaultBranch };
+}
+
+// A durable automatic retry may outlive edits made by the user or a backup restore. Never
+// replay it over a moved branch or a dirty worktree, even if its original turn used no tools.
+export async function workspaceAtCheckpoint(path: string, sha: string): Promise<boolean> {
+  if (!path || !sha || !existsSync(path)) return false;
+  const head = await run(path, ['rev-parse', 'HEAD']);
+  const status = await run(path, ['status', '--porcelain']);
+  return head.code === 0 && head.stdout.trim() === sha && status.code === 0 && !status.stdout.trim();
 }
 
 // TaskHive-only (backup restore, backup.ts): a backup carries no worktrees, so a restored Build gets

@@ -136,6 +136,7 @@ test('chief team tools: read, create, run, confirm, cancel, complete, refuse, te
     const todo = await data(`/api/todos/${ids.todo}`);
     assert.equal(todo.phase, 'todo'); assert.equal(todo.createdBy, chiefAgent.id); assert.equal(todo.ownerId, 'local-user'); assert.equal(todo.sourceBuildId, 'team-local');
     assert.equal((await data('/api/projects/project-local/todos')).filter(row => row.title === 'Chief fixture task').length, 1);
+    assert.ok((await data(`/api/teams/team-local/chief/threads/${thread.id}/watches`)).todos.some(watch => watch.todoId === ids.todo), 'Chief-created tasks are watched in their originating topic');
     await sawEvent(event => event.type === 'todo' && event.doc.id === ids.todo && event.doc.phase === 'todo', 'todo event on the team stream');
     assert.equal(created.list.chips.todos[ids.todo]?.projectName, 'TaskHive', 'todo chip resolved with projectName');
     assert.ok(created.reply.content.includes(`(todo:${ids.todo})`));

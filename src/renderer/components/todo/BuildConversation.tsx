@@ -1,3 +1,4 @@
+import { QueueNotice } from './QueueNotice';
 import { DocumentCard } from './DocumentCard';
 import { MachinePickList } from '../chief/ChiefAgentCard';
 import { useMachines } from '../../lib/machines';
@@ -13,7 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import Svg, { Circle, G, Path } from 'react-native-svg';
 import { BUSY_PHASES, type Todo } from '../../../../packages/types/src/todo';
-import { api } from '../../lib/api';
+import { api, ApiError } from '../../lib/api';
 import { localizeApiError } from '../../lib/apiErrors';
 import {
   agentPhaseForTodo, cancelBuildStep, gateForPhase, isBuildSuperseded, parseDocMarkers, postBuildStep,
@@ -303,9 +304,9 @@ export function BuildConversation({ buildId, todo, onDocOpen }: { buildId: strin
   const turnAgent = findActor(members, assignedAgentId(todo.assignment, agentPhaseForTodo(todo.phase)));
   const imageSupport = useModelImageSupport(teamId, turnAgent as never);
   const phase = todo.phase;
-  const busy = !!live || sending || BUSY_PHASES.includes(phase);
+  const busy = !!live || sending || phase === 'queued' || BUSY_PHASES.includes(phase);
   const side = revisionSideForPhase(phase);
-  const showComposer = busy || !!side;
+  const showComposer = phase !== 'queued' && (busy || !!side);
   const gate = gateForPhase(phase);
   const canReview = (gate === 'confirm' && !!build?.planDocId) || (gate === 'review' && !!build?.changesDocId);
   const failedId = useMemo(() => (messages ? failedTurnId(messages) : null), [messages]);
@@ -387,6 +388,8 @@ export function BuildConversation({ buildId, todo, onDocOpen }: { buildId: strin
   if (messages === null) return <StreamSkeleton />;
   return (
     <View className="min-w-0 flex-1">
+      {build?.queue ? <QueueNotice buildId={buildId} queue={build.queue} /> : null}
+      {phase === 'failed' && !build?.runs?.length && build?.errorMessage ? <Text selectable className="mx-4 my-3 text-sm text-danger">{localizeApiError(t, new ApiError(409, build.errorMessage, {}))}</Text> : null}
       <ScrollView
         ref={scrollRef}
         className="flex-1"

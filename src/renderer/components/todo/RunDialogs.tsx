@@ -131,10 +131,9 @@ export function StartBuildSheet({ todo, onClose, onStarted }: {
     let buildId: string | undefined;
     try {
       buildId = await triggerBuild(todo.projectId, todo.id, mode, { assignment: chosen, withChecklist, machineId });
-      if (!buildId) { toast.success(t('todo_modal.started_toast', { seq: todo.seqNum }), { id }); return; }
-      if (mode === 'reuse-run') await postBuildStep(buildId, { action: 'confirm' });
+      if (!buildId) { toast.success(t('queue_waiting'), { id }); return; }
       onStarted?.(buildId, startsWithPlan(mode));
-      toast.success(t('todo_modal.started_toast', { seq: todo.seqNum }), { id });
+      toast.success(t('queue_waiting'), { id });
     } catch (error) {
       if (buildId) onStarted?.(buildId, startsWithPlan(mode));
       toast.error(localizeApiError(t, error), { id });

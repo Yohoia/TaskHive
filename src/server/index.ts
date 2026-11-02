@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { existsSync } from 'node:fs';
 import next from 'next';
 import { initializeStore, closeStore } from './store';
-import { closeStreams, startMachines, startSchedules } from './api';
+import { closeStreams, startMachines, startSchedules, startTaskQueue, startChiefFollowups } from './api';
 import { recoverWorkspaceDiffs as recoverTaskRuns } from './taskRuns';
 import { recoverRestores } from './restore';
 import { applyPendingRestore, finishRestore } from './backup';
@@ -28,6 +28,8 @@ export async function startLocalServer(options: ServerOptions = {}) {
   process.env.TASKHIVE_EXECUTOR_ENTRY ??= resolve(root, 'out/executor/index.js');
   await startMachines();
   // The schedule sweep (schedules.ts); closeStreams stops it before the executor.
+  startTaskQueue();
+  startChiefFollowups();
   startSchedules();
   process.env.NEXT_TELEMETRY_DISABLED = '1';
   // A finished build serves from out/ alone (out/next-app + out/next); without one, Next runs in

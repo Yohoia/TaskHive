@@ -6,6 +6,8 @@ import { ApiError } from './api';
 import type { TKey, Translate, TParams } from './i18n';
 
 const CODES: Record<string, TKey> = {
+  invalid_charter: 'invalid_charter',
+  invalid_compaction_model: 'invalid_compaction_model',
   invalid_question: 'invalid_question',
   invalid_question_answer: 'invalid_question_answer',
   question_not_found: 'question_not_found',
@@ -115,6 +117,13 @@ const CODES: Record<string, TKey> = {
   secret_limit: 'secret_limit',
   input_action_not_available: 'input_action_not_available',
   restore_pending: 'restore_pending',
+  invalid_queue_settings: 'invalid_queue_settings',
+  invalid_retry_policy: 'invalid_retry_policy',
+  retry_workspace_changed: 'retry_workspace_changed',
+  queue_limit: 'queue_limit',
+  queue_cancelled: 'queue_cancelled',
+  queue_superseded: 'queue_superseded',
+  restore_session_missing: 'restore_session_missing',
   restore_not_available: 'restore_not_available',
   invalid_restore_point: 'invalid_restore_point',
   restore_submitted: 'chat.restore_submitted',

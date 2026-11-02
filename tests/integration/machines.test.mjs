@@ -67,8 +67,11 @@ test('local machines: enrollment, real readiness/activity, consent/capacity/team
     machine = await data(path); assert.equal(machine.running, 1); assert.equal((await data('/api/machine/state')).running, 1);
     const build = await data(`/api/builds/${buildId}`); assert.equal(build.pinnedMachineId, id); assert.equal(build.machineId, id); assert.equal(build.runs.at(-1).machineId, id);
     assert.equal((await data(`/api/todos/${slow.id}`)).machineId, id); assert.equal((await data(`${path}/activity`)).tasks[0].todo.id, slow.id);
-    await reject('/api/projects/project-local/builds', 'POST', { todoIds: [waiting.id], withPlan: true }, 409, 'machine_at_capacity');
-    assert.equal((await data(`/api/todos/${waiting.id}`)).latestBuildId, null);
+    const waitingBuild = (await data('/api/projects/project-local/builds', 'POST', { todoIds: [waiting.id], withPlan: true })).buildIds[0];
+    assert.equal((await data(`/api/todos/${waiting.id}`)).phase, 'queued');
+    assert.equal((await data(`/api/builds/${waitingBuild}`)).runs.length, 0);
+    await data(`/api/builds/${waitingBuild}/steps`, 'DELETE');
+    assert.equal((await data(`/api/todos/${waiting.id}`)).phase, 'todo');
     await reject(path, 'DELETE', undefined, 409, 'machine_busy'); await reject('/api/machine/forget', 'POST', {}, 409, 'machine_busy');
     await data(path, 'PATCH', { buildEnabled: false });
     await reject('/api/projects/project-local/builds', 'POST', { todoIds: [waiting.id] }, 409, 'machine_build_disabled');
@@ -99,7 +102,9 @@ test('local machines: enrollment, real readiness/activity, consent/capacity/team
     assert.equal((await data('/api/teams/team-local/chief/threads')).threads.find(t => t.id === thread.id).machineId, id);
     assert.equal((await data(path)).running, 1); assert.equal((await data(`${path}/activity`)).tasks[0].kind, 'chief');
     const blocked = await makeTodo('Blocked by Chief');
-    await reject('/api/projects/project-local/builds', 'POST', { todoIds: [blocked.id] }, 409, 'machine_at_capacity');
+    const blockedId = (await data('/api/projects/project-local/builds', 'POST', { todoIds: [blocked.id] })).buildIds[0];
+    assert.equal((await data(`/api/builds/${blockedId}`)).runs.length, 0, 'Chief occupies the shared execution slot');
+    await data(`/api/builds/${blockedId}/steps`, 'DELETE');
     await data(`/api/teams/team-local/chief/threads/${thread.id}/steps`, 'DELETE');
     await until(async () => !(await data('/api/teams/team-local/chief/threads')).threads.find(t => t.id === thread.id).activeRun, 'Chief stopped');
     // A clean server restart reconnects the saved registration, without changing artifacts.

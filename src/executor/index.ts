@@ -14,6 +14,7 @@ import type { ExecutorDone, ExecutorFrame, ExecutorInbound, ExecutorOutbound, Ex
 import { closeMcpConnections, connectMcpServers, mcpToolDefinitions, type McpConnection } from './mcp';
 import { materializeSkills, mergeSessionSkills, removeStepSkills, repoSkillDirs, sweepStepSkills } from './skills';
 import { attachmentTool, prepareInput, userContent, type AttachmentScope } from './attachments';
+import { compactionExtension } from './compaction';
 
 type Sdk = typeof import('@earendil-works/pi-coding-agent');
 type Session = Awaited<ReturnType<Sdk['createAgentSession']>>['session'];
@@ -103,16 +104,19 @@ async function runStep(step: ExecutorStep): Promise<void> {
   let mcpConns: McpConnection[] = [];
   let skillsDir: string | null = null;
   const started = Date.now();
+  let toolsStarted = false;
   const frame = (body: ExecutorFrame) => send({ type: 'frame', stepId: step.stepId, frame: body });
   // The checkpoint a rewind truncates this conversation's session to (restore.ts).
   const leaf = () => (step.persistent && state.session ? { sessionLeafEntryId: state.session.sessionManager.getLeafId() ?? null } : {});
-  const finish = (result: Omit<ExecutorDone, 'durationMs'>) => send({ type: 'done', stepId: step.stepId, result: { ...result, ...leaf(), durationMs: Date.now() - started } });
+  const finish = (result: Omit<ExecutorDone, 'durationMs'>) => send({ type: 'done', stepId: step.stepId, result: { ...result, retrySafe: !toolsStarted && !String(result.text ?? '').trim(), ...leaf(), durationMs: Date.now() - started } });
 
   let settledText = '';
   let liveText = '';
   let lastStopReason: string | undefined;
   let lastError: string | undefined;
   const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0 };
+  const compactionUsage: NonNullable<ExecutorDone['compactionUsage']> = [];
+  let summaryModel = { provider: step.agent.provider, modelId: step.agent.modelId };
   try {
     frame({ type: 'stage', stage: 'prepare', state: 'start' });
     const sdk = await loadSdk();
@@ -138,10 +142,17 @@ async function runStep(step: ExecutorStep): Promise<void> {
     const materialized = materializeSkills(step.skills, step.agentDir, step.stepId);
     skillsDir = materialized.dir;
     const notes = step.appendSystemPrompt;
+    const settings = sdk.SettingsManager.inMemory();
+    // Never resolve a selected model from pi's built-in catalog outside this team's delivery.
+    const ref = step.compactionModel;
+    const offered = ref && step.providers.some(provider => provider.providerId === ref.provider && provider.models.some(model => model.id === ref.modelId));
+    if (ref && !offered) console.warn('[compaction] Selected summary model was removed; using the conversation model.');
     const loader = new sdk.DefaultResourceLoader({
       cwd: step.cwd,
       agentDir: step.agentDir,
       noExtensions: true,
+      settingsManager: settings,
+      extensionFactories: ref && offered ? [compactionExtension(sdk, ref, settings, used => { summaryModel = used; })] : [],
       noPromptTemplates: true,
       noThemes: true,
       noContextFiles: true,
@@ -174,7 +185,7 @@ async function runStep(step: ExecutorStep): Promise<void> {
     state.interruptBash = () => { for (const command of commands) { command.onData(Buffer.from('\n[command interrupted by explicit user instruction]\n')); command.controller.abort(); } };
     const remoteNames = (step.remoteTools ?? []).map(def => def.name);
     mcpConns = step.mcpServers?.length ? await connectMcpServers(step.mcpServers, step.mcpServerCredentials ?? [], state.preparing.signal) : [];
-    const mcpToolDefs = mcpConns.length && !state.cancelled ? await mcpToolDefinitions(mcpConns, [...step.tools, ...remoteNames]) : [];
+    const mcpToolDefs = mcpConns.length && !state.cancelled ? await mcpToolDefinitions(mcpConns, [...step.tools, ...remoteNames], state.preparing.signal) : [];
     const { session } = await sdk.createAgentSession({
       cwd: step.cwd,
       agentDir: step.agentDir,
@@ -185,9 +196,10 @@ async function runStep(step: ExecutorStep): Promise<void> {
       tools: [...step.tools, ...remoteNames, ...mcpToolDefs.map(def => def.name), ...(step.attachments ? ['attachment'] : [])],
       customTools: [...remoteTools(step), ...mcpToolDefs, ...(step.tools.includes('bash') ? [bash] : []), ...(step.attachments ? [attachmentTool(step.attachments)] : [])] as never,
       sessionManager,
-      settingsManager: sdk.SettingsManager.inMemory(),
+      settingsManager: settings,
       thinkingLevel: (step.agent.thinkingLevel || undefined) as never,
     });
+    if (step.durableRetry) session.setAutoRetryEnabled(false);
     state.session = session;
     session.agent.steeringMode = 'all';
     for (const entry of state.entries.values()) session.agent.steer({ role: 'user', content: userContent(state.attachments, entry.content), timestamp: entry.createdAt, steerId: entry.id } as never);
@@ -203,6 +215,7 @@ async function runStep(step: ExecutorStep): Promise<void> {
       frame({ text: '\n\n' });
     };
     session.subscribe(event => {
+      if (event.type === 'tool_execution_start') toolsStarted = true;
       if (event.type === 'message_start' && event.message.role === 'user') {
         const id = (event.message as unknown as { steerId?: string }).steerId ?? state.promptSteerId;
         state.promptSteerId = undefined;
@@ -245,6 +258,11 @@ async function runStep(step: ExecutorStep): Promise<void> {
         return;
       }
       if (event.type === 'compaction_start' || event.type === 'compaction_end') {
+        if (event.type === 'compaction_start') summaryModel = { provider: step.agent.provider, modelId: step.agent.modelId };
+        if (event.type === 'compaction_end' && event.result?.usage) {
+          const u = event.result.usage;
+          compactionUsage.push({ ...summaryModel, inputTokens: u.input, outputTokens: u.output, cacheReadTokens: u.cacheRead, cacheWriteTokens: u.cacheWrite, costUsd: u.cost.total });
+        }
         frame({ type: 'compact', active: event.type === 'compaction_start' });
         return;
       }
@@ -285,9 +303,10 @@ async function runStep(step: ExecutorStep): Promise<void> {
       ...(failed ? { error: lastError ?? 'model_error' } : {}),
       cancelled: state.cancelled,
       usage,
+      compactionUsage,
     });
   } catch (error) {
-    finish({ text: settledText + liveText, error: error instanceof Error ? error.message : String(error), cancelled: state.cancelled, usage });
+    finish({ text: settledText + liveText, error: error instanceof Error ? error.message : String(error), cancelled: state.cancelled, usage, compactionUsage });
   } finally {
     try { state.session?.dispose(); } catch { /* already disposed */ }
     await closeMcpConnections(mcpConns);

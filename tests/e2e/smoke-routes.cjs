@@ -4,6 +4,7 @@ const { app, dialog } = require('electron');
 const { mkdtempSync, mkdirSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
+if (process.env.TASKHIVE_SOFTWARE_RENDERING === '1') app.disableHardwareAcceleration();
 
 const dataRoot = mkdtempSync(join(tmpdir(), 'taskhive-routes-'));
 process.env.TASKHIVE_USER_DATA = dataRoot;
@@ -48,6 +49,8 @@ app.on('browser-window-created', (_event, win) => {
 async function run(win) {
   const wc = win.webContents;
   await wait(4000);
+  // Optional unattended mode keeps ordinary desktop input out of this route sweep.
+  if (process.env.TASKHIVE_HIDE_WINDOW === '1') win.hide();
   const ids = JSON.parse(await wc.executeJavaScript(`(async () => {
     const call = (path, body) => fetch(path, { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) }).then(r => r.json());
     const project = await call('/api/projects', { teamId: 'team-local', name: 'Smoke project' });

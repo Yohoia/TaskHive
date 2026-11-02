@@ -5,6 +5,7 @@ import { hostname, cpus, totalmem, freemem, loadavg } from 'node:os';
 import { join } from 'node:path';
 import { statfsSync } from 'node:fs';
 import { getStore } from './store';
+import { pendingJobs, queueSettings } from './taskQueue';
 import { ensureExecutorReady, executorSnapshot, RunError, subscribeExecutor } from './runs';
 import type { DesktopMachineEnroll, DesktopMachineState } from '../../packages/types/src/desktop';
 import type { MachinePublic, MachineActivity } from '../../packages/types/src/machine';
@@ -109,13 +110,21 @@ export function desktopMachineState(): Omit<DesktopMachineState, 'logPath'> {
 }
 // No registry preserves the pre-enrollment local workflow. Once registered, all new turns use
 // the local machine's team, consent, readiness and capacity gates. Existing turns may finish.
-export function selectMachine(teamId: string, requested?: unknown, excludeBuild?: string, slots = 1): string | null {
+export function selectMachine(teamId: string, requested?: unknown, excludeBuild?: string, slots = 1, waitForCapacity = false): string | null {
   const row = registration();
-  if (!row) { if (requested != null) throw new RunError(404, 'machine_not_found'); return null; }
+  const occupied = new Set(executorSnapshot().runs.map(run => run.conversationId).filter(id => id !== excludeBuild));
+  for (const job of pendingJobs()) if (job.status === 'claimed' && job.buildId !== excludeBuild) occupied.add(job.buildId);
+  for (const id of globalThis.__taskhiveMerging ?? []) if (id !== excludeBuild) occupied.add(id);
+  const capacity = Math.min(queueSettings().maxConcurrentTasks, row?.maxConcurrentTasks ?? Infinity);
+  const admitted = !!excludeBuild && pendingJobs().some(job => job.buildId === excludeBuild && job.status === 'claimed');
+  if (!row) {
+    if (requested != null) throw new RunError(404, 'machine_not_found');
+    if (!waitForCapacity && !admitted && occupied.size + slots > capacity) throw new RunError(409, 'machine_at_capacity');
+    return null;
+  }
   if (row.teamId !== teamId || (requested != null && requested !== row.id)) throw new RunError(404, 'machine_not_found');
   if (!row.buildEnabled) throw new RunError(409, 'machine_build_disabled');
   if (!machineView(row).isOnline) throw new RunError(409, 'machine_offline');
-  const tasks = machineActivity().tasks.filter(t => !excludeBuild || t.buildId !== excludeBuild);
-  if (row.maxConcurrentTasks != null && tasks.length + slots > row.maxConcurrentTasks) throw new RunError(409, 'machine_at_capacity');
+  if (!waitForCapacity && !admitted && occupied.size + slots > capacity) throw new RunError(409, 'machine_at_capacity');
   return row.id;
 }

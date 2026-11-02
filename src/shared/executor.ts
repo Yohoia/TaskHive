@@ -52,6 +52,8 @@ export interface StepMcpServerCredential {
 }
 
 export interface ExecutorStep {
+  reportOnly?: boolean;
+  durableRetry?: boolean;
   stepId: string;
   conversationId: string;
   // Working directory the agent runs in (a worktree, or the chief's own directory).
@@ -63,6 +65,8 @@ export interface ExecutorStep {
   prompt: string;
   systemPrompt?: string;
   appendSystemPrompt?: string;
+  // A Chief's optional summary model; null/absent keeps pi's main-model default.
+  compactionModel?: { provider: string; modelId: string } | null;
   tools: string[];
   remoteTools?: RemoteToolDef[];
   agent: { provider: string; modelId: string; thinkingLevel?: string | null };
@@ -93,6 +97,7 @@ export type ExecutorFrame =
   | { type: 'stage'; stage: 'prepare' | 'model' | 'wrapup'; state: 'start' | 'done' };
 
 export interface ExecutorDone {
+  retrySafe?: boolean;
   text: string;
   stopReason?: string;
   stopError?: string;
@@ -100,6 +105,7 @@ export interface ExecutorDone {
   cancelled?: boolean;
   durationMs: number;
   usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd: number };
+  compactionUsage?: ({ provider: string; modelId: string } & NonNullable<ExecutorDone['usage']>)[];
   // A persistent step's session leaf when the turn ended (machine turnReport, machine-dist.js:25286);
   // null = the session is still empty. Absent when no session was opened.
   sessionLeafEntryId?: string | null;

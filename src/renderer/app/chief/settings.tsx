@@ -20,6 +20,8 @@ import { bcp47, useT } from '../../lib/i18n';
 import type { TodoPhase } from '../../../../packages/types/src/todo';
 import { SpecMarkdown } from '../../components/todo/SpecMarkdown';
 import { AgentMemories } from '../../components/memory/AgentMemories';
+import { api } from '../../lib/api';
+import { toast } from '../../lib/toast';
 
 const TABS = [
   { key: 'agent', labelKey: 'chief.agent' },
@@ -100,7 +102,7 @@ export default function ChiefSettingsPage() {
   // The agent's runtime/model arrive as member events; a reconnect may have missed them.
   useEffect(() => subscribeTeamEvents(event => {
     if (teamId && ['machine', 'machine_delete', 'machine_presence', 'reconnect'].includes(event.type)) { void getMachines(teamId).then(setMachines); if (event.type === 'machine_delete') void reload(); }
-    if (event.type === 'reconnect' || (event.type === 'member' && event.doc && (event.doc as { actorId?: string }).actorId === data?.chief.agent?.agentId)) void reload();
+    if (['reconnect', 'watch', 'chief_notice'].includes(event.type) || (event.type === 'member' && event.doc && (event.doc as { actorId?: string }).actorId === data?.chief.agent?.agentId)) void reload();
   }), [reload, teamId, data?.chief.agent?.agentId]);
 
   // The draft follows the stored charter when a different chief loads (team switch).
@@ -276,9 +278,11 @@ export default function ChiefSettingsPage() {
             </ListRow>
           ))}
           {group.watches.map(watch => (
-            <ListRow key={watch.todoId} onPress={() => router.push(`/todo/${watch.todoId}`)}>
+            <ListRow key={watch.todoId}>
               <Text className="min-w-0 flex-1 text-sm text-content" numberOfLines={1}>{`#${watch.seqNum} ${watch.title}`}</Text>
               <PhasePill phase={watch.phase as TodoPhase} />
+              <Button small onPress={() => router.push(`/todo/${watch.todoId}`)}>{t('followup_open')}</Button>
+              <Button small onPress={() => { if (teamId) void api(`/api/teams/${teamId}/chief/threads/${group.threadId}/watches`, { method: 'DELETE', body: { todoId: watch.todoId } }).then(reload).catch(error => toast.error(localizeApiError(t, error))); }}>{t('followup_unwatch')}</Button>
             </ListRow>
           ))}
         </ListCard>

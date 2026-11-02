@@ -1,7 +1,8 @@
 // Team resource writes shared by the UI routes (api.ts) and the Chief's confirm/input cards
 // (cards.ts), so a card that deletes or saves does exactly what the matching page does.
 import { getStore } from './store';
-import { RunError } from './runs';
+import { cleanupFollowups } from './followups';
+import { activeRunOf, RunError } from './runs';
 import { BUSY_TODO_PHASES } from './todos';
 import { heldBy, releaseAttachments } from './attachments';
 import { TEAM_SECRET_MAX_DESCRIPTION_CHARS, TEAM_SECRET_MAX_PER_TEAM, TEAM_SECRET_MAX_VALUE_BYTES, TEAM_SECRET_NAME_RE } from '../../packages/types/src/cards';
@@ -16,6 +17,7 @@ export function deleteTodo(todo: Row, emit: Emit): void {
   if (BUSY_TODO_PHASES.includes(todo.phase)) throw new RunError(409, 'run_active');
   const held = heldBy('todo', todo.id);
   store().delete('todos', todo.id); releaseAttachments(held);
+  cleanupFollowups('todoId', todo.id);
   emit(todo.teamId, { type: 'todo_delete', todoId: todo.id, projectId: todo.projectId, v: (todo.v ?? 1) + 1 });
 }
 // DELETE /api/teams/:t/agents/:id: the agent and its member rows.
@@ -24,6 +26,35 @@ export function deleteAgent(teamId: string, agent: Row, emit: Emit): void {
   emit(teamId, { type: 'member_delete', actorId: agent.id, v: (agent.v ?? 1) + 1 });
 }
 export function deleteSecret(secret: Row): void { store().delete('secrets', secret.id); }
+
+// Shared by ordinary resource routes and confirm cards: drop removed grants from all agents.
+export function deleteGrantedResource(teamId: string, resource: Row, collection: 'skills' | 'mcp-servers', publish: (teamId: string, type: string, row: Row) => void): void {
+  if (resource.teamId !== teamId) throw new RunError(404, 'not_found');
+  const field = collection === 'skills' ? 'skills' : 'mcpServers';
+  const changed: Row[] = [];
+  store().transaction(() => {
+    store().delete(collection, resource.id);
+    for (const agent of store().list<Row>('agents').filter(row => row.teamId === teamId && (row[field] ?? []).includes(resource.id))) {
+      const next = store().put('agents', { ...agent, [field]: agent[field].filter((id: string) => id !== resource.id), updatedAt: Date.now(), v: Number(agent.v ?? 0) + 1 });
+      const member = store().list<Row>('members').find(row => row.actorId === agent.id && row.teamId === teamId);
+      if (member) changed.push({ ...member, actor: next, v: next.v });
+    }
+  });
+  for (const member of changed) publish(teamId, 'member', member);
+}
+export function deleteTopic(topic: Row, emit: Emit): void {
+  if (activeRunOf(topic.id)) throw new RunError(409, 'run_active');
+  const held = heldBy('thread', topic.id);
+  cleanupFollowups('threadId', topic.id);
+  store().transaction(() => {
+    store().delete('threads', topic.id);
+    for (const [collection, field] of [['messages', 'conversationId'], ['documents', 'buildId'], ['steers', 'conversationId']]) {
+      for (const row of store().list<Row>(collection).filter(row => row[field] === topic.id)) store().delete(collection, row.id);
+    }
+  });
+  releaseAttachments(held);
+  emit(topic.teamId, { type: 'chief_thread_delete', threadId: topic.id, v: Number(topic.v ?? 0) + 1 });
+}
 
 // Team secret create/update (index.ts:2804–2830): the name and scope are fixed at creation, the
 // value is write-only and encrypted at once, never returned. Throws the routes' error codes.

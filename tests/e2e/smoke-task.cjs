@@ -61,6 +61,7 @@ app.on('browser-window-created', (_event, win) => {
       const buildOf = async id => request(`/api/builds/${(await todoState(id)).latestBuildId}`);
 
       await js("localStorage.setItem('tds.locale','zh'); localStorage.setItem('tds-theme','light')");
+      await request('/api/user/me', 'PATCH', { notificationPrefs: { push: false } });
       // Enroll through the real preload bridge and observe the fork's readiness/count events.
       await js("window.machineEvents=[]; window.__TDS_DESKTOP__.machine.onState(s=>window.machineEvents.push(s)); true;");
       await win.loadURL(`${base}/app/resources/machines`);
@@ -281,6 +282,53 @@ app.on('browser-window-created', (_event, win) => {
       assert.ok(!(await text()).includes(secretValue), 'the value is not shown after saving');
       assert.ok(!JSON.stringify(await request(`/api/conversations/${questionThread.id}/messages`)).includes(secretValue), 'the value never enters the conversation');
 
+      // The four remaining original confirm actions are usable from their cards.
+      const extraSkill = await request('/api/skills', 'POST', { teamId: 'team-local', name: 'UI disposable skill', files: [{ name: 'SKILL.md', content: '# UI fixture' }] });
+      const extraConnection = await request('/api/teams/team-local/mcp-servers', 'POST', { label: 'UI disposable connection', slug: 'ui-disposable', transport: 'stdio', command: 'false', args: [] });
+      const extraProvider = await request('/api/teams/team-local/providers', 'POST', { kind: 'custom', providerId: 'ui-disposable', label: 'UI disposable provider', baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions', models: [{ id: 'unused' }] });
+      const extraTopic = (await request('/api/teams/team-local/chief/threads', 'POST')).thread;
+      await request(`/api/teams/team-local/chief/threads/${extraTopic.id}`, 'PATCH', { title: 'UI disposable topic' });
+      for (const [tool, field, resource, collection] of [
+        ['delete_skills', 'skillIds', extraSkill, 'skills'], ['delete_mcp_servers', 'serverIds', extraConnection, 'mcp-servers'],
+        ['delete_providers', 'providerIds', extraProvider, 'providers'], ['delete_topics', 'topicIds', extraTopic, 'threads'],
+      ]) {
+        await cardStep(tool, { [field]: [resource.id] });
+        await until(() => js("[...document.querySelectorAll('[data-testid=content-markdown]')].length > 0"), 'card conversation renders');
+        await click('删除', { which: 'last' });
+        await until(async () => { const { getStore } = await import('../../out/server/store.js'); return !getStore().get(collection, resource.id); }, `${tool} deleted by card`);
+        await until(async () => !(await request(`/api/conversations/${questionThread.id}/messages`)).activeRun, `${tool} outcome done`);
+      }
+      // Chief rewind from a user message: history and pi session move together, text returns to input.
+      const beforeRewind = await request(`/api/conversations/${questionThread.id}/messages`);
+      const lastUser = beforeRewind.messages.filter(m => m.role === 'user').at(-1);
+      await click('恢复到此处', { by: 'label', which: 'last' });
+      await shows('已经执行的任务、资源修改、记忆和定时操作会保留。');
+      await click('恢复', { which: 'last' });
+      await until(async () => (await request(`/api/conversations/${questionThread.id}/messages`)).historyEpoch === 1, 'Chief history rewound');
+      assert.ok(!(await request(`/api/conversations/${questionThread.id}/messages`)).messages.some(m => m.id === lastUser.id));
+      await until(() => js(`[...document.querySelectorAll('textarea')].some(t=>t.value===${JSON.stringify(lastUser.content)})`), 'Chief rewind prefills composer');
+      writeFileSync(join(__dirname, '../../docs/screenshots/stage5-chief-restore.png'), (await win.capturePage()).toPNG());
+
+      // The original Markdown libraries render GFM tables, nested formatting and task markers.
+      const markdownTodo = await request('/api/projects/project-local/todos', 'POST', { title: 'Markdown library acceptance', spec: '# Markdown fixture\n\n| Feature | Result |\n| --- | --- |\n| GFM table | Rendered cell |\n\n- [ ] Parent **bold and _italic_**\n  - [x] Nested task\n\n> Quoted **text**\n\n```js\nconst checkbox = "- [ ] code only";\n```\n\n[Project](project:project-local)' });
+      await win.loadURL(`${base}/app/todo/${markdownTodo.id}`); await shows('Rendered cell'); await shows('Nested task');
+      assert.equal(await js("document.querySelectorAll('[role=checkbox]').length"), 2, 'code fence markers are never checkboxes');
+      assert.ok(!(await text()).includes('| Feature |'), 'table syntax is parsed');
+      await js("document.querySelector('[role=checkbox]').click()");
+      await until(async () => (await request(`/api/todos/${markdownTodo.id}`)).spec.includes('- [x] Parent'), 'marked checkbox maps to the source');
+      await until(() => js("document.querySelector('[role=checkbox]').getAttribute('aria-checked') === 'true'"), 'checked task updates in the renderer');
+      writeFileSync(join(__dirname, '../../docs/screenshots/stage5-markdown-library.png'), (await win.capturePage()).toPNG());
+      // Ten DiceBear previews are distinct SVG faces; changing team style changes the actual face.
+      await win.loadURL(`${base}/app/team/settings`); await shows('notionists');
+      assert.ok(!(await text()).includes('未打包 DiceBear'), 'obsolete avatar limitation removed');
+      const avatars = await js("[...document.querySelectorAll('[role=radio]')].filter(e=>['notionists','lorelei','openPeeps','avataaars','bottts','thumbs','pixelArt','shapes','glass','identicon'].includes(e.getAttribute('aria-label'))).map(e=>e.querySelector('svg')?.innerHTML)");
+      assert.equal(avatars.length, 10); assert.ok(avatars.every(Boolean)); assert.equal(new Set(avatars).size, 10);
+      await js("document.querySelector('[role=radio][aria-label=lorelei]').click()");
+      await until(async () => (await request('/api/teams/team-local')).avatarStyle === 'lorelei', 'team avatar style saved');
+      await win.loadURL(`${base}/app/team/settings`); await shows('lorelei');
+      assert.equal(await js("document.querySelector('[role=radio][aria-label=lorelei]').getAttribute('aria-checked') ?? document.querySelector('[role=radio][aria-label=lorelei]').getAttribute('aria-selected')"), 'true');
+      writeFileSync(join(__dirname, '../../docs/screenshots/stage5-dicebear-library.png'), (await win.capturePage()).toPNG());
+
       // Rewind from the answer bubble: the plan turn goes, the question card reopens and the answer
       // returns to the composer.
       await win.loadURL(`${base}/app/todo/${questionTodo.id}`); await shows('已回答');
@@ -290,6 +338,50 @@ app.on('browser-window-created', (_event, win) => {
       await shows('Agent 需要你的输入', 'question card reopened');
       await until(() => js("[...document.querySelectorAll('textarea')].some(t=>t.value.includes('Q: 选择存储方式？'))"), 'answer back in the composer');
       assert.equal((await request(`/api/documents/${questionDocId}`)).answeredAt, undefined);
+
+      // Persistent queue UI: settings save, pause, enqueue via the real start sheet, cancel,
+      // then resume another queued task and verify it still stops at the plan approval gate.
+      await win.loadURL(`${base}/app/settings`); await shows('任务队列与重试');
+      await type('本机并发上限（1–100）', '1'); await type('新任务自动重试次数（0–3）', '2'); await click('保存', { which: 'last' });
+      await until(async () => (await request('/api/local/task-queue/settings')).maxConcurrentTasks === 1, 'queue capacity saved');
+      await click('暂停队列'); await until(async () => (await request('/api/local/task-queue/settings')).paused, 'queue paused');
+      const queueTodo = await request('/api/projects/project-local/todos', 'POST', { title: 'Queue UI acceptance', spec: 'Read and plan without executing.' });
+      await request(`/api/todos/${queueTodo.id}`, 'PATCH', { assignment: { build: { agentId: agent.id } } });
+      await win.loadURL(`${base}/app/todo/${queueTodo.id}`); await click('开始'); await shows('开始任务'); await click('先做规划');
+      await until(async () => (await todoState(queueTodo.id)).phase === 'queued', 'task queued while paused');
+      await shows('任务已加入队列'); await shows('队列已暂停');
+      const queuedBuild = await buildOf(queueTodo.id); assert.equal(queuedBuild.runs.length, 0);
+      writeFileSync(join(__dirname, '../../docs/screenshots/stage5-task-queue.png'), (await win.capturePage()).toPNG());
+      await click('取消排队'); await until(async () => (await todoState(queueTodo.id)).phase === 'todo', 'queue cancelled from UI');
+      await click('开始'); await shows('开始任务'); await click('先做规划'); await shows('任务已加入队列');
+      await click('队列设置'); await shows('任务队列与重试'); await click('继续队列');
+      await until(async () => (await todoState(queueTodo.id)).phase === 'confirm', 'resumed task stops at Confirm');
+      await win.loadURL(`${base}/app/todo/${queueTodo.id}`); await shows('方案 · v1');
+      assert.deepEqual((await buildOf(queueTodo.id)).runs.map(r => r.phase), ['plan']);
+      await win.loadURL(`${base}/app/settings`); await shows('任务队列与重试');
+      assert.equal(await js("document.querySelector('input[aria-label=\"本机并发上限（1–100）\"]').value"), '1');
+      assert.equal(await js("document.querySelector('input[aria-label=\"新任务自动重试次数（0–3）\"]').value"), '2');
+      writeFileSync(join(__dirname, '../../docs/screenshots/stage5-queue-settings.png'), (await win.capturePage()).toPNG());
+
+      // A watched revision wakes Chief in read-only mode, renders a quiet task notice, marks
+      // its topic read when viewed and exposes the persisted inbox and unwatch controls.
+      const followed = (await request('/api/teams/team-local/chief/threads', 'POST')).thread;
+      await request(`/api/teams/team-local/chief/threads/${followed.id}`, 'PATCH', { title: 'Follow-up acceptance' });
+      await request(`/api/teams/team-local/chief/threads/${followed.id}/watches`, 'POST', { todoId: queueTodo.id, wakeOn: ['gate'], reason: 'Report when the new plan is ready.' });
+      await win.loadURL(`${base}/app/chief/settings?tab=watches`); await shows('Queue UI acceptance'); await shows('取消关注');
+      writeFileSync(join(__dirname, '../../docs/screenshots/stage5-chief-watches.png'), (await win.capturePage()).toPNG());
+      await request(`/api/builds/${(await buildOf(queueTodo.id)).id}/steps`, 'POST', { action: 'revision', side: 'plan', feedback: 'Follow-up acceptance: refine verification.' });
+      await until(async () => { const m = await request(`/api/conversations/${followed.id}/messages`); return m.messages.some(row => row.automatic) && !m.activeRun; }, 'Chief reports watched plan');
+      win.focus(); await win.loadURL(`${base}/app/chat?team=team-local&id=${followed.id}`); await shows('关注任务更新');
+      assert.equal((await text()).includes('Automatic watched-task update.'), false, 'internal wake prompt is hidden');
+      await until(async () => !(await request('/api/teams/team-local/notifications')).unreadThreadIds.includes(followed.id), 'viewing the topic marks it read');
+      writeFileSync(join(__dirname, '../../docs/screenshots/stage5-chief-followup.png'), (await win.capturePage()).toPNG());
+      await win.loadURL(`${base}/app/settings?tab=notifications`); await shows('本地通知'); await shows('Follow-up acceptance');
+      if (await enabled('全部标为已读')) await click('全部标为已读');
+      await until(async () => (await request('/api/teams/team-local/notifications')).items.every(n => n.readAt), 'inbox mark all read');
+      writeFileSync(join(__dirname, '../../docs/screenshots/stage5-local-notifications.png'), (await win.capturePage()).toPNG());
+      await win.loadURL(`${base}/app/chief/settings?tab=watches`); await shows('取消关注'); await click('取消关注');
+      await until(async () => !(await request(`/api/teams/team-local/chief/threads/${followed.id}/watches`)).todos.length, 'unwatch from settings');
 
       await win.loadURL(`${base}/app/resources/machines/${machine.id}`); await shows('接受新任务');
       await js("document.querySelector('[role=checkbox]').click()");
@@ -304,7 +396,7 @@ app.on('browser-window-created', (_event, win) => {
       assert.notEqual(reEnrolled.id, machine.id); assert.equal(reEnrolled.deviceId, machine.deviceId);
       assert.equal(readFileSync(join(repo, 'conflict.txt'), 'utf8'), 'agent\nuser\n');
       assert.deepEqual(errors, []);
-      console.log('[task-e2e] PASS: local enrollment + live worker/activity + task selection + full task/review/conflict + questions + Chief cards + consent + removal/re-enrollment');
+      console.log('[task-e2e] PASS: local enrollment + live worker/activity + task selection + full task/review/conflict + questions + all seven Chief confirm cards + Chief rewind + GFM + ten DiceBear styles + persistent queue/pause/cancel + Chief watch/report/unread/inbox + consent + removal/re-enrollment');
       clearTimeout(timer); app.quit();
     } catch (error) { console.error('[task-e2e] FAIL', error); clearTimeout(timer); app.exit(2); }
   });

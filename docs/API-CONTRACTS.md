@@ -1,6 +1,8 @@
-# 原版前端 API 兼容契约
+# TaskHive API 兼容契约与本地扩展
 
-本文件依据已提取的 `todos/web-beautified/entry-1d22ce31f356e5dc91ba14d759c8d326.js`，下称 `entry`。行号属于该美化文件。它记录客户端实际读取的数据，不代表恢复了原版服务端实现。首次整理：2026-10-30。
+本文件依据已提取的 `todos/web-beautified/entry-1d22ce31f356e5dc91ba14d759c8d326.js`，下称 `entry`。行号属于该美化文件。它记录客户端实际读取的数据，不代表恢复了原版服务端实现。首次整理：2026-10-30；对齐当前本地实现：2026-11-02。
+
+阶段 4 核心执行与阶段 5 的定时、能力注入、记忆、附件、仓库浏览、卡片、回退、备份、持久任务队列及 Chief 关注/本地通知均已接入。下文区分原版请求形状与本地实现/偏差；原版调用点不是本地支持承诺。源码入口为 `src/server/api.ts` 及各专题模块；运行证据见 [VALIDATION.md](VALIDATION.md)。
 
 ## 1. 启动顺序与最小响应
 
@@ -34,10 +36,10 @@
 | `GET /api/teams/:id/members` | **裸数组** `Member[]` | actorId、role 决定管理员身份 |
 | `GET /api/user/me` | 对象 | `pinnedProjectIds:[]`，账户与通知配置 |
 | `GET /api/teams/:id/progress` | `{todos:[],builds:[]}` | 两个字段都会直接迭代 |
-| `GET /api/teams/:id/notifications` | `{unreadThreadIds:[]}` | 转成 Set |
+| `GET /api/teams/:id/notifications` | `{items:Notification[],unreadThreadIds:string[]}` | 本地持久通知；未读主题转成 Set |
 | `GET /api/teams/:id/chief/threads` | `{threads:[]}` | 不能返回裸数组 |
 
-Team 最小业务字段：`id,name,createdAt,plan,avatarStyle`；plan 原版只识别 `free` 或 `pro`，不要直接设置 `plan:"local"`，否则 `PLAN_LIMITS[plan]` 读取会报错。本地套餐应通过显式适配实现。
+Team 最小业务字段：`id,name,createdAt,plan,avatarStyle`。原版客户端只识别 `free` 或 `pro`，直接收到 `plan:"local"` 时可能在 `PLAN_LIMITS[plan]` 读取处报错；这是原版兼容约束。当前本地 API 实际返回 `plan:'local'`，由自写前端按本地语义显示。`serve-original.mjs` 只转发请求并改 Origin/Host，不转换这个响应，不能据此宣称旧 bundle 已与当前 API 完整兼容。
 
 Member 必要结构：
 
@@ -74,20 +76,23 @@ data: {"type":"ping","seq":1}
 
 常规事件携带单调递增 `seq`，跳号会触发全量 reload；ping 的 seq 是当前最后事件序号，而不是每次心跳加一。
 
-客户端接收的事件类型至少包括：`todo`、`todo_delete`、`build`、`member`、`member_delete`、`project`、`project_delete`、`machine`、`machine_delete`、`machine_presence`、`notification`、`chief_brief`、`reconnect`。实体更新用 `{type,doc,v,seq}`。删除字段因实体不同，如 `todoId`、`projectId`、`machineId`。不要用所有请求返回空对象的方式伪装契约完成。
+原版客户端识别的事件类型至少包括：`todo`、`todo_delete`、`build`、`member`、`member_delete`、`project`、`project_delete`、`machine`、`machine_delete`、`machine_presence`、`notification`、`chief_brief`、`reconnect`。实体更新用 `{type,doc,v,seq}`。删除字段因实体不同，如 `todoId`、`projectId`、`machineId`。不要用所有请求返回空对象的方式伪装契约完成。
+
+本地当前还发布 `task_queue`、`watch`、`chief_notice`、`notifications_read`、`chief_thread`、`chief_thread_delete`、`schedule`、`schedule_delete`、`document` 等扩展事件，具体字段见各专题；会话流的 `resync/history_restored` 与团队流分开处理。列出原版事件不代表本地已经生成 `chief_brief` 等未实现事件。
 
 ## 3. 项目与 Todo
 
 模块 715，entry:70413：
 
-- `POST /api/projects`：本地空项目提交 `{provider:'platform',teamId,name}`；GitHub 提交 `{provider:'github',teamId,name,repoFullName,installationId,defaultBranch}`；外部 Git 提交 `{provider:'external',teamId,name,url,defaultBranch,username?,token?,sshKey?,knownHosts?}`。
+- 原版 `POST /api/projects`：空项目提交 `{provider:'platform',teamId,name}`；GitHub 提交 `{provider:'github',teamId,name,repoFullName,installationId,defaultBranch}`；外部 Git 提交 `{provider:'external',teamId,name,url,defaultBranch,username?,token?,sshKey?,knownHosts?}`。
+- 本地创建只接受 `provider:'none'|'platform'`（默认 none），均先建立未关联项目；GitHub/external 返回 501 `git_import_not_implemented`。关联本机仓库使用下方 `/repository` 扩展，不创建远端仓库或推送。
 - 创建返回**裸 Project 对象**，前端立即读取 `id`。
 - `GET /api/projects/:id` 返回裸 Project；`PATCH` 接受如 `{name}`；`DELETE` 删除。
 - Project 使用字段：`id,teamId,name,provider,createdAt,iconUrl,defaultBranch,repoFullName`，其余 Git 字段按功能按需提供。
 - `GET /api/projects/:id/todos`、`GET /api/projects/:id/tags` 均返回裸数组（模块 1000，entry:116316）。
 - `POST /api/projects/:id/todos` 提交 `{title,spec,tagIds?}`，返回裸 Todo，至少包含 `id,projectId,title,spec,seqNum,phase,createdAt,ownerId,tagIds`。
 - `GET /api/todos/:id` 返回裸 Todo；详情读取 `buildHistory:[]`、`latestBuildId`、`assignment`、`hasChecklist`。
-- `GET /api/todos/:id/checklist`：详情独立读取，需按 checklist 客户端结构实现；不可因为接口清单遗漏就跳过。
+- `GET /api/todos/:id/checklist`：本地当前返回空数组；生成核对清单未接入，启动时 `withChecklist:true` 明确拒绝，不能将空数组视为清单能力已完成。
 - `POST /api/todos/:id/close` 原版有延迟撤销交互（模块 1067）。
 - `POST /api/projects/:id/builds` 返回 `{buildIds:[]}`，见下方“Todo 执行”。
 
@@ -99,20 +104,40 @@ data: {"type":"ping","seq":1}
 
 | 请求 | 输入与结果 |
 | --- | --- |
-| `POST /api/projects/:p/builds`（模块 1163，entry:137535） | `{todoIds, assignment?, machineId?, withChecklist, withPlan \| reusePlan:true}` → `{buildIds}`，不含 `status`。每个 todo 一个 Build，设置 `latestBuildId` 并在 `buildHistory` 前插；阶段 `queued` → `planning`（withPlan）或 `building`（直接执行）。`reusePlan` 复制上一个 Build 的计划文档为新 Build 的 v1，直接停在 `confirm`；上一个 Build 无计划为 409 `plan_not_ready`。仓库未绑定 409 `repository_not_bound`；处于 `UNBUILDABLE_TODO_PHASES`（queued/忙碌/confirm）409 `todo_phase_conflict`；done/failed/review/todo/closed 为重新运行，旧 Build 只读保留 |
-| `POST /api/builds/:b/steps`（模块 1164） | 立即返回 `{ok:true, runId}`，不含 `status`（模块 718 entry:70565 遇到 `status` 会轮询）。`{action:'confirm'}`（entry:208824）：仅 `confirm`，无计划 409 `plan_not_ready`，进入 `building`，会话写入系统消息 `{kind:'plan_confirmed'}`。`{action:'revision', side, feedback, clientMessageId?, origin?}`（entry:210244）：`side` 必须等于 `revisionSideForPhase(phase)`，否则 409 `todo_phase_conflict`；用户消息 id 为 `${buildId}:${clientMessageId}`，重复为 409 `duplicate_message`。`{action:'retry'}`（entry:210311）：仅 `failed` 且最后一轮失败，否则 409 `nothing_to_retry`/`todo_phase_conflict`；同一 Build、分支重跑该轮（merge 使用独立临时会话），系统消息 `{kind:'turn_retried'}`。`{action:'review',agentId,note?,thinkingLevel?,machineId?}`：在 confirm/review 发起独立审核，返回 `{ok:true,runId}`；详见下方独立审核契约 |
-| `DELETE /api/builds/:b/steps[?runId=&discard=1]`（entry:137894） | 立即返回 `{ok:true}`；没有进行中的轮次 409 `no_active_run`，`runId` 不是当前轮次 409 `run_view_outdated`。被停止的轮次标 `cancelled`，消息 `stopReason:'cancelled'`、`cancelledBy{id,name,discarded?}`，todo 停在该轨道的关口（`restPhaseOf`：计划轨 `confirm`，执行轨 `review`）。普通生产轮不丢弃：已写文件作为一次 checkpoint 提交并生成变更版本；`discard=1`：工作树 `reset --hard` 回到本轮开始时的 checkpoint 并 `clean -fd`，不生成新版本。合并轮只保留或移除私有现场，原产物不变；审核轮忽略 discard |
+| `POST /api/projects/:p/builds`（模块 1163，entry:137535） | `{todoIds, assignment?, machineId?, withChecklist?, withPlan?, reusePlan?, confirmReusedPlan?, retryPolicy?}` → `{buildIds}`，不含 `status`。每个 todo 一个 Build，设置 `latestBuildId` 并在 `buildHistory` 前插；先持久入队，派发后才由 `queued` 进入 `planning`（withPlan）或 `building`（直接执行）。`reusePlan` 在工作区准备成功后复制旧计划为新 Build 的 v1，默认停在 `confirm`；只有显式 `confirmReusedPlan:true` 代表提前确认复用计划；上一个 Build 无计划为 409 `plan_not_ready`。仓库未绑定 409 `repository_not_bound`；处于 `UNBUILDABLE_TODO_PHASES`（queued/忙碌/confirm）409 `todo_phase_conflict`；done/failed/review/todo/closed 为重新运行，旧 Build 只读保留 |
+| `POST /api/builds/:b/steps`（模块 1164） | 可立即启动时返回 `{ok:true, runId}`；容量不足时返回 `{ok:true,runId:queueId,queued:true}`，不含 `status`（模块 718 entry:70565 遇到 `status` 会轮询）。`{action:'confirm'}`（entry:208824）：仅 `confirm`，无计划 409 `plan_not_ready`，进入 `building`，会话写入系统消息 `{kind:'plan_confirmed'}`。`{action:'revision', side, feedback, clientMessageId?, origin?}`（entry:210244）：`side` 必须等于 `revisionSideForPhase(phase)`，否则 409 `todo_phase_conflict`；用户消息 id 为 `${buildId}:${clientMessageId}`，重复为 409 `duplicate_message`。`{action:'retry'}`（entry:210311）：仅 `failed` 且最后一轮失败，否则 409 `nothing_to_retry`/`todo_phase_conflict`；同一 Build、分支重跑该轮（merge 使用独立临时会话），系统消息 `{kind:'turn_retried'}`。`{action:'review',agentId,note?,thinkingLevel?,machineId?}`：在 confirm/review 发起独立审核，返回 `{ok:true,runId}`；详见下方独立审核契约 |
+| `DELETE /api/builds/:b/steps[?runId=&discard=1]`（entry:137894） | 立即返回 `{ok:true}`；没有进行中的轮次且没有待派发队列记录时为 409 `no_active_run`，`runId` 不是当前轮次 409 `run_view_outdated`。被停止的轮次标 `cancelled`，消息 `stopReason:'cancelled'`、`cancelledBy{id,name,discarded?}`，todo 停在该轨道的关口（`restPhaseOf`：计划轨 `confirm`，执行轨 `review`）。普通生产轮不丢弃：已写文件作为一次 checkpoint 提交并生成变更版本；`discard=1`：工作树 `reset --hard` 回到本轮开始时的 checkpoint 并 `clean -fd`，不生成新版本。合并轮只保留或移除私有现场，原产物不变；审核轮忽略 discard |
 | `POST /api/builds/:b/merge`（entry:137903） | 仅 `review`、有 `diffHash`、`merged !== true`，无冲突返回 `{ok:true, merged:true}`；有冲突返回 `{ok:true, merged:false, runId}` 并进入 building，见下方“合并（本地落地）” |
 | `POST /api/todos/:id/{complete,reset,uncomplete,reopen,close}`（模块 1451 entry:177371–177536，模块 1612 entry:208855） | 返回裸 Todo。`complete`：拒绝 `isCompleteRejectedPhase`、queued 和进行中的轮次；记录 `prevPhase`，有未合并 diff 时系统消息 `todo_completed{unmerged:true, branch}`。`close`：拒绝 `isCloseRejectedPhase`。`uncomplete`（仅 done）/`reopen`（仅 closed）回到 `uncompleteTargetOf`（`prevPhase`，否则有 Build 为 review、无 Build 为 todo）。`reset`：仅 `isResettablePhase`，先停止进行中的轮次，删除该 todo 的全部 Build/消息/文档，回到 `todo` 且 `latestBuildId:null` |
-| `GET /api/builds/:id` | 裸 Build（types:1962–2039）：`id, todoId, withPlan, withChecklist, prevPhase, triggerSource:'user', pinnedMachineId:null, planDocId, changesDocId, errorMessage, createdAt, prUrl:null, merged, diffHash, checkpointError, pendingRestore:null, historyEpoch:0, v`；无 `status`。本地附加字段：`worktreePath, branch, baseSha, headSha, repositoryPath, defaultBranch, mergedSha?, runs[]`（BuildRun types:4010：`id, phase, status, agent, createdAt, completedAt, durationMs, usage, errorMessage, stopReason, commitSha, cancelledBy`，另有本地 `startSha`、`prompt`） |
+| `GET /api/builds/:id` | 裸 Build（types:1962–2039）：`id, todoId, withPlan, withChecklist, prevPhase, triggerSource:'user'\|'chief'\|'schedule', pinnedMachineId, planDocId, changesDocId, errorMessage, createdAt, prUrl:null, merged, diffHash, checkpointError, pendingRestore:null\|RestoreCheckpoint, historyEpoch, v`；无 `status`。本地附加字段：`worktreePath, branch, baseSha, headSha, repositoryPath, defaultBranch, mergedSha?, runs[]`（BuildRun types:4010：`id, phase, status, agent, createdAt, completedAt, durationMs, usage, errorMessage, stopReason, commitSha, cancelledBy`，另有本地 `startSha`、`prompt`）；Build 另带重试策略快照 `retryPolicy` 及响应时计算的 `queue`，见下一节 |
 | `GET /api/documents/:id` | `{id, kind:'plan'\|'changes', content, version, buildId, createdAt, agentId, runId}`；changes 另有 `content:'', headSha, baseSha, diffHash, changesSummary{files[{path,additions,deletions}],additions,deletions}`（types:2049–2097）。本地附加 `todoId, teamId`。缺失 404 |
 | `GET /api/documents/:id/versions`（entry:113636） | `{versions}`：同一 Build 同 kind 的文档，按 `version` 倒序；阶段 5 起每个版本可带 `restoreMessageId`（见「检查点回退」） |
 | `GET /api/documents/:id/diff[?against=:docId]`（模块 1423 entry:171713） | DiffResponse（types:2735–2765）`{isGit, files[{path, additions, deletions, patch, canExpand?, omitted?}], mergeBaseSha, headSha, unavailableReason?}`。changes：真实 `git diff -M -U3 baseSha headSha`（或 `against` 文档的 headSha），`patch` 为单文件 `diff --git` 段，可直接给 `packages/core/src/diff.ts parseDiff`；单文件超 500 KB 只留头部并标 `omitted:'too_large'`，总量超 2 MB 后标 `omitted:'budget', canExpand:true`；git 无法回答时 `unavailableReason:'unavailable'`。plan：必须带 `against`（同 Build 的另一版计划，entry:209362），用 `git diff --no-index` 比较 Markdown，`isGit:false`，路径 `plan.md` |
 | `GET /api/documents/:id/diff/file?path=[&against=]`（entry:171734） | 单个全上下文 DiffFile（无 `canExpand`）；文件不在 diff 中 404 |
 
+### 持久队列、共享并发与有限安全重试（本地扩展）
+
+| 接口 | 契约 |
+| --- | --- |
+| `GET /api/local/task-queue/settings` | `{maxConcurrentTasks:4,maxRetries:0,paused:false}` 为初始默认值；本机数据目录共享，跨团队总量控制 |
+| `PATCH /api/local/task-queue/settings` | 仅上述字段，分别为整数 1–100、整数 0–3、布尔；非法返回 400 `invalid_queue_settings`。重试上限只影响新 Build；暂停只阻止任务队列派发，当前轮次完成，普通 Chief 对话及只读自动汇报不受暂停开关控制 |
+| `GET /api/teams/:id/queue` | `{items:[{buildId,id,kind,status,position,availableAt,reason,attempt}],settings}`，仅返回该团队；不暴露内部操作载荷 |
+
+初次启动原子保存 Build/Todo 与队列记录后返回 `{buildIds}`，不保证已经开始模型轮次。`retryPolicy:{maxRetries:0..3}` 可覆盖新 Build 的全局默认，非法为 400 `invalid_retry_policy`。`reusePlan:true` 默认仍等确认；界面「复用并执行」显式传 `confirmReusedPlan:true`，记录的是已获用户确认的操作。
+
+等待期间 Todo.phase 为 `queued`。满载时确认/修改/审核/重试等模型步骤返回 `{ok:true,runId:queueId,queued:true}`；派发后真实 runId 通过 Build/会话事件取得。队列绑定期望轮数、historyEpoch 与计划/变更文档，过期不执行。已确认的计划只在容量可用时执行，其他计划不会自动批准。任务最多保留 1000 个等待/已领取记录，超限 409 `queue_limit`。
+
+Build GET 与团队 build 事件附加 `queue:null|{id,kind:'prepare'|'step'|'retry',status:'waiting'|'claimed',position,availableAt,reason,attempt}`，position 为该团队等待序位（claimed 为 0）；team `task_queue` 事件为 `{id,buildId,status}`，提示重读。先入先出选择可运行任务，离线/关闭接单的等待记录显示原因；等待退避中的任务不阻塞其他可运行任务。
+
+`DELETE /api/builds/:b/steps` 也支持取消队列，无 runId 或指定 queueId；初次准备取消回到 todo，保留取消历史，后续步骤恢复原关口，自动重试取消回到 failed。取消不删除已存在的工作树。等待任务退出/重启保存；已领取但未发出模型轮次可重新准备，已执行中断轮次仍失败，不能自动重放。
+
+并发取全局与登记机器上限较小值，未登记也受全局约束。Chief 即时对话、真实执行轮次、已领取准备与合并保留位共享计数；等待不占位。定时到期预检仍按容量报告 skipped_quota，不改变定时规则原有语义。单个本地服务调度，不提供分布式抢占。
+
+自动重试仅适用于生产计划/执行（含修订）的瞬时模型失败：429/500/502/503/504 或连接超时等，并且无任何输出、工具调用、已送达插话、问答或文件/提交变化。认证、配额/账单、Git、工作区、执行器中断不重试；审核、合并、Chief 不使用此策略。生产轮次关闭 SDK 内部自动重试，避免倍增。按每个逻辑轮次最多额外 0–3 次，等待 2/4/8 秒；每次新轮次保留失败历史及 attempt/retryRootId。派发前再次核对工作树干净且 HEAD 等于记录的 checkpoint，否则失败 `retry_workspace_changed`，不覆盖文件。重试不自动合并或批准计划。
+
 ### 独立审核（review sink）
 
-`POST /api/builds/:b/steps` 的 `review` 只在 confirm/review 且分别有 planDocId/changesDocId 时接受。agentId 必须是本团队 Agent；note 最多 800 字符；thinkingLevel 使用既有档位；machineId 可选本团队已登记的本机，离线、关闭接单或达到容量上限时明确拒绝。请求可带当前 planDocId 或 changesDocId，过期 409。再次启动或修改/删除/重绑运行中的任务与项目会被忙碌状态拒绝。
+`POST /api/builds/:b/steps` 的 `review` 只在 confirm/review 且分别有 planDocId/changesDocId 时接受。agentId 必须是本团队 Agent；note 最多 800 字符；thinkingLevel 使用既有档位；machineId 可选本团队已登记的本机，离线或关闭接单时明确拒绝；单纯容量不足由统一步骤入口保存待审核请求，返回 `queued:true`，派发前再次核对文档与机器。请求可带当前 planDocId 或 changesDocId，过期 409。再次启动或修改/删除/重绑运行中的任务与项目会被忙碌状态拒绝。
 
 创建 `review_requested{name,actorId,reviewerId,reviewer,note?,byAgent?}` 系统消息，轮次为 plan_review/implement_review，阶段为 plan_reviewing/implement_reviewing，消息与 activeRun 带审核者 Agent 元数据。服务端准备独立 detached checkout 和私有上下文文件，执行器只允许 read/grep/find/ls，persistent:false，不接生产会话，也没有可写远程工具。审核固定于发起时的 Document 和 SHA，读取范围是任务、固定产物和对话。变化 Diff 使用现有预算与省略标记。
 
@@ -140,7 +165,7 @@ data: {"type":"ping","seq":1}
 
 中断与关闭：退出时父进程等待执行器结束再关闭 SQLite；执行器收到 SIGTERM/SIGINT/SIGHUP 或 IPC 断开时中止会话并等待 pi 清理工具（包括 detached bash 进程组），8 秒上限。重启时运行中的轮次标 `failed`、`errorMessage:'executor_interrupted'`，todo 进入 `failed`；`recoverWorkspaceDiffs` 为被中断的执行轮补做 checkpoint 和 changes 文档，之后可 retry 或重新运行；不会自动续跑或标成成功。
 
-本地未提供：核对清单 `withChecklist:true`（501 `checklist_not_connected`）、PR、推送、回退 `/api/conversations/:id/restore` 与 `pendingRestore`、steer。删除或 reset 不删除 worktree/分支，清理入口尚未提供。worktree 是 Git 文件隔离，执行器以当前本机用户权限运行。
+本地未提供：核对清单 `withChecklist:true`（501 `checklist_not_connected`）、PR 与托管推送。Build 回退、`pendingRestore` 与 steer 已实现，见下文对应契约。删除或 reset 不删除 worktree/分支，清理入口尚未提供。worktree 是 Git 文件隔离，执行器以当前本机用户权限运行。
 
 本地适配（非原版）：
 
@@ -174,7 +199,7 @@ Next 的 catch-all 文件名决定被它从 query 中剔除的键：`pages/api/[
 
 ```json
 {
-  "chief": {"id":"chief-local","charter":"","agent":null,"machineId":null},
+  "chief": {"id":"team-local","teamId":"team-local","charter":"","agent":null,"machineId":null,"compactionModel":null},
   "agentActor": null,
   "watches": [],
   "wakes": []
@@ -183,14 +208,41 @@ Next 的 catch-all 文件名决定被它从 query 中剔除的键：`pages/api/[
 
 证据：模块 1392，entry:164472 直接迭代 watches/wakes、164519 直接读取 chief.id。`PATCH` 修改 chief 配置；绑定 agent 时提交 `agent:{agentId,thinkingLevel?}`。不存在 agent 可以真实为空，不应伪造模型或在线执行状态。
 
+`charter` 为字符串，最多 20,000 字符，可清空；无效值返回 `400 invalid_charter`。设置页与 `update_team` 输入卡保存的章程，在下一次新 Chief 轮次中作为 `## Team charter` 加入系统提示；既有主题续接也读取最新配置。运行中的轮次保持启动时的配置快照，自动汇报仍受只读工具白名单限制。
+
+`compactionModel` 为 `null` 或 `{provider,modelId}`。`null` 使用对话主模型；对象必须引用当前团队模型目录中的模型，格式错误返回 `400 invalid_compaction_model`，不可用/跨团队引用返回 `409 model_unavailable`，拒绝时整次 PATCH 不写入。配置在下一次新 Chief 轮次交给执行器，长对话达到 pi 自动压缩阈值时生效；不会立即压缩，也不更换回复主模型。执行器通过 `session_before_compact` 调用 pi 的原有 `compact()`，保留分段、摘要检查点、重试与停止信号。模型后来被删除、凭据不可用或摘要失败时记录警告并回退主模型；用户取消不会启动回退或保存半截摘要。成功摘要的用量单独归入实际执行摘要的 provider/model，普通回复用量继续归主模型。
+
 Chief threads（模块 1070，entry:120695）：
 
 - `GET /chief/threads[?context=1]` → `{threads:[]}`。
 - `POST /chief/threads` → `{thread:Thread}`。
 - `PATCH /chief/threads/:id` 提交 `{title}`、`{briefSeenAt}`、`{waitingDoneAt}`，返回 `{thread:Thread}`。
 - `DELETE /chief/threads/:id[?moveWatchesTo=]`。
-- `GET /chief/threads/:id/watches` → `{todos:[]}`。
+- `GET /chief/threads/:id/watches` → `{todos:WatchView[]}`；`WatchView` 含 todoId/seqNum/title/phase/threadId/threadTitle/createdAt/reason/wakeOn。
 - Thread 字段：`id,teamId,title,createdAt,updatedAt,lastTurnAt,lastUserAt,activeRun,lastTurnFailed,historyEpoch`。新空会话 `title:null,lastTurnAt:null,activeRun:false`。
+
+### 任务关注与本地通知（2026-11-02）
+
+原版依据：types/index.ts:2297–2340（TodoWatch/WatchWakeEvent/todoWatchId）、3084–3102（Notification），llms-full.txt「Event-filtered watches」。窄契约在 `packages/types/src/watch.ts`；调度与持久化为本地 `src/server/followups.ts`，不是恢复的云端服务。
+
+| 请求/工具 | 本地契约 |
+| --- | --- |
+| `POST /api/teams/:t/chief/threads/:id/watches` | `{todoId,reason?,wakeOn?:('gate'\|'done'\|'merged'\|'closed')[]\|null}`；同用户/任务只有一行，显式关注可移动至同团队的另一个主题。自动关注默认 `['gate','done']`，已有关注保留；显式省略/null 为全部事件，空数组只保存静默消息，失败/审核失败/任务问答始终触发汇报 |
+| `DELETE /api/teams/:t/chief/threads/:id/watches` | `{todoId}`，幂等；只撤销当前主题的关注，并使尚未发送的自动汇报失效 |
+| `GET /api/teams/:t/chief` | `watches` 返回本团队真实关注视图；`wakes:[]` 仍表示未提供定时唤醒 |
+| `watches` / `watch_todos` / `unwatch_todos` | Chief 工具，分别读本主题关注、`{todoIds,reason?,wakeOn?}`、`{todoIds}`；只处理本团队任务，不启动任务 |
+| `GET /api/teams/:t/notifications` | `{items,unreadThreadIds}`；items 为当前用户最近 100 条，按 createdAt 降序；未读集合包含所有未读 chief_message 的主题，不限于最近 100 条 |
+| `PATCH /api/teams/:t/notifications` | `{threadId}`、`{ids:string[≤100]}` 或 `{all:true}` 标为已读，返回更新后的视图；跨团队主题 404，非法选择 400 |
+
+通知沿用 `id,teamId,userId,type,entityId,entityRef,agent,snippet,readAt,createdAt,channels` 形状，`channels:['local']` 只表示本地记录，不冒充已投递邮件/远程推送。涵盖计划关口、执行审阅、失败、结束、定时派发失败和 Chief 回复。snippet 复用原版 `markdownExcerpt`，不把 chip 的内部链接格式放进通知正文。
+
+服务每 500ms 合并读取任务当前状态；游标/关注/通知/待汇报记录保存在 SQLite。新任务发布时建立基线，避免快速失败漏报；已有任务不会因首次升级就批量补发旧通知。只在派发时仍匹配当前 Build/关口/轮次的更新启动汇报。忙碌、容量不足、离线或未配置 Chief 时，主题内消息与通知先持久保存，自动汇报等待；取消关注、换主题或任务状态已更新则淘汰旧待汇报。无定时规则的终态会消费关注，审核失败仍在关口，不消费；定时任务继续保留。
+
+自动汇报走 Chief/pi 的真实轮次，`automatic:true` / `origin:'synthetic'` 的内部提示不展示，也不是回退锚点。工具只提供 projects/todos/agents/conversation/watches/schedules；服务端再次校验只读白名单，不注入 MCP、密钥、附件工具、确认/输入卡或记忆写工具。`ExecutorStep.reportOnly` 阻止通用 dispatch 补入附件权限。自动汇报不会执行、批准、修订、完成或合并任务。它可能消耗用户配置模型的额度。
+
+发送前原子记录 claimed；进程中断后不重放不确定的轮次，已保存的主题消息仍可查看。每条更新至多发起一个自动轮次；模型失败不无限补发。主题或任务删除会清理其关注/待汇报与对应通知。团队事件新增 `watch`、`chief_notice`、`notification`、`notifications_read`，会话新增 `resync` 提示重读快照。
+
+前端沿用侧栏未读样式，打开可见主题标已读，后续新消息只在窗口聚焦时自动清除未读；设置页支持单条跳转及全部已读。应用打开时在前台提供页内提醒，在后台按 notificationPrefs.push 调用现有系统通知桥接。系统权限/投递受 OS 控制；关闭应用期间不运行此调度，没有邮件、远程推送、每日/每周摘要、`set_wake` 或自动执行的委托机制。
 
 `GET /api/conversations/:id/messages[?before=:createdAt,:id]`（模块 968，entry:113457）：
 
@@ -213,7 +265,7 @@ Chief 发送（阶段 4 里程碑 1，已实现）：
 - `DELETE` 同路径停止当前一轮，返回 `{ok}`；已产出的文本保留，消息 `stopReason:'cancelled'`。
 - `GET /api/conversations/:id/stream`：SSE 默认 message 事件，每 4s `{"type":"ping"}`。事件序列 `step_start{assistantMessageId,messagePhase,userMessageId,userText,userCreatedAt,assistantCreatedAt,agent}` → `delta{text}` / `thinking{text}` / `tool_start{toolName,detail,startedAt}` / `stage{stage,state}` / `retry{attempt,maxAttempts}` / `compact{active}` → `state{messageId,durationMs,stopReason?}` 或 `failed{messageId,error,durationMs}`（模块 1458）。
 - 有进行中的一轮时删除会话返回 409 `run_active`。线程变更经团队流 `chief_thread{doc}` 推送。
-- 执行：本地服务端 fork `out/executor/index.js`（pi 运行时），见 VALIDATION.md。questionAnswer 已接入（见问答卡契约）；steer、附件尚未实现。
+- 执行：本地服务端 fork `out/executor/index.js`（pi 运行时），见 VALIDATION.md。questionAnswer、steer 与附件已接入，见问答卡、执行中插话和附件契约。
 
 Chief 团队工具（阶段 4，2026-10-31）：
 
@@ -226,24 +278,36 @@ Chief 团队工具（阶段 4，2026-10-31）：
 | `todos` | 原名（MCP） | 无 `id`：按项目分组列表，`projectId/phase[]/query/limit(≤500,默认50)/sort`，默认排除 done/closed；有 `id`：完整读取（阶段、负责人、Agent、最新 Build、全文 spec） |
 | `agents` | 原名（MCP；`runPresets` 未提供） | Agent id、名称、模型、思考档位、描述；本团队登记的机器 ID、在线/接单状态与运行数量 |
 | `conversation` | 原名（MCP） | 最新 Build：轮次与状态（含 `stopped by …`，cancellerNote types:3981）、计划 `[plan](doc:id)`、变更摘要、对话记录（每条≤2000 字、总量≤12000 字，保留最新）、进行中轮次（阶段、耗时、当前工具、最新文本）。原版的增量读取游标未实现 |
-| `create_todo` | 原名 | `{projectId,title,spec?}`，建 backlog todo（不启动）；`createdBy`=Chief 的 Agent、`ownerId`=本地用户、`sourceBuildId`=Chief id；10 分钟内相同建立返回原 todo；每 24 小时 100 个（ACCOUNT_TODO_DAILY_CAP）、项目未完成 400 个（MAX_OPEN_TODOS_PER_PROJECT）。自动关注未实现 |
+| `create_todo` | 原名 | `{projectId,title,spec?}`，建 backlog todo（不启动）；`createdBy`=Chief 的 Agent、`ownerId`=本地用户、`sourceBuildId`=Chief id；10 分钟内相同建立返回原 todo；每 24 小时 100 个（ACCOUNT_TODO_DAILY_CAP）、项目未完成 400 个（MAX_OPEN_TODOS_PER_PROJECT）。自动关注到发起创建的主题 |
 | `update_todo` | 原名 | `{id,title?,spec?,tagIds?}`，规则同 PATCH `/api/todos/:id` |
 | `run_builds` | 原名 | `{items[≤20]{todoId,…选项}, …选项作批量默认, fromScratch?}`；`agentId` 可为 id 或唯一名称（去掉 `@`/`agent:`）；未指定时用 todo 自己的分配，否则继承项目中最近分配的 Agent，都没有时返回 `NOTHING STARTED` 与 Agent 名单。分组按 groupDispatchItems（types:2436），`withPlan` 缺省为 false（与 `!!item.withPlan` 一致）；failed 且满足 continuesInPlace（types:2452）时原地 retry。Build `triggerSource:'chief'`，首条消息 `triggerBy:'chief'`。`machineId` 传递给同一运行入口并按机器分组；`withChecklist`、`presetId` 如实拒绝，不启动 |
 | `confirm_builds` | 原名 | `{todoIds}`，仅 owner；走 `POST /api/builds/:b/steps {action:'confirm'}`，系统消息 `plan_confirmed{name,actorId,agent,agentId}` 且 `triggerBy:'chief'` |
-| `cancel_builds` | 原名 | `{todoIds, discard?}`（`discard` 依据 Canceller.discarded 注释重建），`cancelledBy{id,name,agent:true}`；queued 阶段（仅建工作树期间）拒绝 |
+| `cancel_builds` | 原名 | `{todoIds, discard?}`（`discard` 依据 Canceller.discarded 注释重建），`cancelledBy{id,name,agent:true}`；支持取消持久队列；初次准备回到 todo，等待的后续轮次回到原关口 |
 | `run_review` | 原名 | todoId、审核 agentId（ID/唯一精确名称）、可选 note/thinkingLevel；原入口启动独立审核和一次自动修订，按团队隔离，同一 Chief 轮次每 Todo 最多一次。不确认/合并/完成，也不假装已完成审核 |
 | `message_todo` | 原名 | confirm/review/failed 时以 `origin:'chief'` 发起计划/执行修订；运行中插话与 `interrupt` 拒绝 |
-| `complete_todos` / `close_todos` / `reopen_todos` | 原名 | 走 `/api/todos/:id/{complete,close,uncomplete|reopen}`，提示消息带 `agent/agentId` |
+| `complete_todos` / `close_todos` / `reopen_todos` | 原名 | 走 `/api/todos/:id/{complete,close,uncomplete\|reopen}`，提示消息带 `agent/agentId` |
 | `schedules` | 原名（MCP） | 本团队定时规则（可按 `todoId`）：规则 id、周期、时区、下次运行、上次触发与结果、机器、Agent |
 | `schedule_todo` | 原名（MCP） | `{todoId,kind,minute?,hour?,weekday?,at?(ISO 8601，无偏移时按 tz 墙钟),tz?(缺省为用户时区),machineId?,agentId?,thinkingLevel?}`；仅 owner。`scheduleId` 编辑已有规则为重建（依据 changelog「The chief and the schedule tools can create or edit a rule」）。错误 not_owner/schedule_limit/time_past/agent_not_in_team 转成文字；结果回报下次运行时间 |
 | `unschedule_todo` | 原名（MCP） | `{todoId,scheduleId?}`；缺 `scheduleId` 时删该 todo 全部规则；仅 owner |
 
-Chief 提示加入「按用户明确要求设定定时、自己的主意先问」（llms-full.txt「Schedules」「Chief › Scheduling in plain words」）以及用户时区和当前时间行（changelog「Chief: time awareness」）。本地时区取服务端进程时区（桌面版即用户本机）。原版定时后自动关注该 todo 并回报到主题，本地未实现（无 watches）。
+Chief 提示加入「按用户明确要求设定定时、自己的主意先问」（llms-full.txt「Schedules」「Chief › Scheduling in plain words」）以及用户时区和当前时间行（changelog「Chief: time awareness」）。本地时区取服务端进程时区（桌面版即用户本机）。Chief 创建、启动与设置定时规则时自动关注该 todo；已有关注不会被自动调用覆盖。定时规则仍存在时，任务结束后保留关注。
 
-未提供（不注册，提示词中写明）：`merge_builds`、`issues`/`pull_requests`/`workflow_runs`、密钥与连接工具、`machines`、`skills`、`watch_todos`/`set_wake`、`update_topic_brief`、建项目/Agent。
+当前普通 Chief 轮次还注册卡片资源读取 `secrets/skills/mcp_servers/providers/topics`、安全输入 `set_secret/update_team` 和七类删除提议工具，详见确认/输入卡；这些不是自动只读汇报的工具集。
+
+未提供：`merge_builds`、`issues`/`pull_requests`/`workflow_runs`、`machines`、按需加载技能工具 `load_skill`、连接/模型服务的创建编辑、`set_wake`、`message_chief`、`update_topic_brief`、建项目/Agent。资源列表工具 `skills` 已提供，不能与“按需加载技能”混为一谈。
 
 - Chief 提示（重建自 llms-full.txt「Chief」）：只编排不写代码；进度靠工具查询；用户要求才运行，自己的主意先用 ask_user 问答卡询问；`confirm_builds` 只在用户最新消息批准时调用；spec 四段式（原话引用、带来源的事实、带来源的约束、待定问题）；todo/项目用 `[#seq](todo:id)` / `[名称](project:id)` 标记引用；明确列出本地不可用的能力。
 - `/messages` 的 `chips`（ChipRefs，types:3984）：按消息中的 `todo:`/`project:`/`skill:`/`doc:` 标记批量解析，只解析会话所属团队的实体；todos 附 `projectName`。前端：`components/todo/RefChip.tsx`（原版 ContentMarkdown 的 chip：todo 显示 TodoMention 图标+序号，项目显示项目徽标+名称，文档显示文档图标+标签），`components/chat/TurnTrailer.tsx`（TurnTrailer/ThinkingBlocks/TurnStatus：流式时转圈+耗时+tracePreview，展开为 `$ 工具 详情` 列表；结束为「完成 Ns」/「已被 X 停止」/截断提示）。悬停卡片未实现。
+
+### 执行中插话（steer，阶段 4）
+
+实现：`src/server/steering.ts`、`runs.ts`、`api.ts` 与执行器 IPC；原版调用点为 entry 模块 1461。适用于 Build 与 Chief 会话。
+
+- `POST /api/conversations/:id/steer {content,clientMessageId?,runId?,interrupt?}`：运行中返回 `{messageId,createdAt}`，正文非空且最多 100000 字符，`clientMessageId` 为 1–80 位字母数字/下划线/连字符，`interrupt` 必须为 boolean。每会话 queued + held 最多 20 条（409 `steer_queue_full`）；指定的运行过期为 409 `run_view_outdated`。重复 id 与相同内容返回原记录，内容不同或已撤回为 409 `duplicate_message`。
+- 按创建顺序在当前工具调用结束后送入同一 pi 轮；`interrupt:true` 仅中断正在执行的 bash，不取消该轮。`steer_pending` 事件携带队列记录；确认送达后以 `steer` 事件加入用户消息（`origin:'steer'`）。
+- `DELETE` 同路径，JSON `{messageId}` → `{ok:true}`；不存在 404 `steer_not_found`，已送达 410 `steer_delivered`，执行器未确认撤回 503 `steer_retract_failed`；重复撤回幂等。成功发出 `steer_retract`。
+- `/messages` 返回 `steerPending:[{messageId,content,createdAt,runId,status,reason?}]`。轮次正常结束/取消时未送达记录变为 held，分别带 `turn_ended` / `run_cancelled`；重启保留待处理记录，已提交正文不丢失。
+- 消息到达时该轮已结束则走下一轮入口：Build 在 confirm/review/failed 继续原轨道，Chief 开新一步，返回 `{ok:true,runId}`；不会因为插话自动确认计划或合并。旧 Build 拒绝，Build 的待完成物理回退先处理。Chief 的 `message_todo` 工具仍不支持运行中插话/interrupt，不能与此 UI/API 能力混同。
 
 ### 问答卡（阶段 4）
 
@@ -264,25 +328,32 @@ Chief 提示加入「按用户明确要求设定定时、自己的主意先问�
 
 原版依据：types:2049（DocumentKind）、2508–2531（ConfirmItem/ConfirmPayload/InputPayload/SetSecretInput）、2566–2573（UpdateTeamInput）、2639–2646、2811–2815（密钥上限）；web ConfirmCard 模块 1398（`POST /api/documents/:id/decision {decision}` → `{failed?}`，entry:167295）、InputCard 模块 1401（`POST /api/documents/:id/input {decision,…}`，entry:167745）、useDecisionRecord 模块 969、ownChiefScope 模块 1399、postChiefStep 模块 1140；llms-full.txt「Document kinds」「Secrets」「Chief」。窄模块 `packages/types/src/cards.ts`；服务端 `src/server/cards.ts`，删除与密钥校验与页面共用 `src/server/resources.ts`。提出卡片的工具定义、条目形状和标“local”的护栏为重建。
 
-- 只在 Chief 主题中出现（原版 ownChiefScope）。远程工具与 ask_user 同一传输：`delete_todos{todoIds}`、`delete_agents{agentIds}`、`delete_secrets{secretIds}`（1–20 个，可带 reason）产生 `kind:'confirm'` 文档 `{action,items[{id,label,subtitle?,detail?}],reason?}`；`set_secret{name,description?,projectId?,secretId?}` 与 `update_team{name?,charter?}` 产生 `kind:'input'` 文档。另有只读 `secrets`（只列名称/id/范围/描述）。提出即结束本轮（endsTurn），不删除任何东西。文档 id `confirm-<runId>`/`input-<runId>`，带 `runId`、`questionScope:'chief'`，复用问答卡的 `[Question](doc:id)` 引用补齐、崩溃修复和主题删除清理。不能删除 Chief 自己运行所用的 Agent。
+- 只在 Chief 主题中出现（原版 ownChiefScope）。远程工具与 ask_user 同一传输：`delete_todos{todoIds}`、`delete_agents{agentIds}`、`delete_secrets{secretIds}`、`delete_skills{skillIds}`、`delete_mcp_servers{serverIds}`、`delete_providers{providerIds}`、`delete_topics{topicIds}`（1–20 个，可带 reason）产生 `kind:'confirm'` 文档 `{action,items[{id,label,subtitle?,detail?}],reason?}`；`set_secret{name,description?,projectId?,secretId?}` 与 `update_team{name?,charter?}` 产生 `kind:'input'` 文档。另有只读 `secrets`（名称/id/范围/描述）及 `skills/mcp_servers/providers/topics`（名称与 id，不返回凭据）。提出即结束本轮（endsTurn），不删除任何东西。文档 id `confirm-<runId>`/`input-<runId>`，带 `runId`、`questionScope:'chief'`，复用问答卡的 `[Question](doc:id)` 引用补齐、崩溃修复和主题删除清理。不能删除 Chief 自己运行所用的 Agent，也不能通过卡片删除当前主题。删除技能/连接会清理 Agent 的对应授权；删除主题同时清理其消息、文档、插话及附件引用，并发布 `chief_thread_delete{threadId,v,seq}`。
 - `set_secret` 的参数里没有 value；模型传 value 会被拒绝（pi 参数校验或服务端护栏）。值只经 `/input` 进入，立即用 store 的 AES-GCM 加密写入密钥表；文档、消息、team/会话 SSE、模型请求和数据目录文件都不出现明文（测试逐个扫描）。
 - `POST /api/documents/:id/decision {decision:'confirm'|'cancel'}` → `{ok:true, failed?:[itemId]}`；`POST /api/documents/:id/input {decision:'submit'|'cancel', …}`：set_secret 带 `{value?, description?}`（create 必须有值，update 留空保留原值；≤64 KiB，名称规则/重名/50 条上限同密钥页），返回 `{ok:true, secretId, name}`；update_team 带卡片上的 `{name?, charter?}`，name 写团队，charter 写本团队 Chief。决定写在文档 `answer:[{chosen:['confirmed'|'cancelled'|'submitted']}]`、`answeredAt`，在同一 SQLite 事务中比较并设置，只能用一次：再次提交 409 `card_decided`。确认删除先记录决定再逐项删除，单项失败进 `failed`。
-- 可操作条件：文档属于该 Chief 主题、没有进行中的轮次（409 `run_active`）、对话没有越过它（之后已有用户消息即 409 `card_expired`，对应原版「已过期」）。错误 kind/不存在 404 `document_not_found`，非法 decision 400 `invalid_decision`，其他 input action 501 `input_action_not_available`。
+- 可操作条件：文档属于该 Chief 主题、没有进行中的轮次（409 `run_active`）或待完成的 Chief 回退（409 `restore_pending`）、对话没有越过它（之后已有用户消息即 409 `card_expired`，对应原版「已过期」）。错误 kind/不存在 404 `document_not_found`，非法 decision 400 `invalid_decision`，其他 input action 501 `input_action_not_available`。
 - 继续对话：与原版一致，客户端在决定成功后把本地化结果（如「已删除任务"…"。」「已添加密钥 X。」「已取消，保留了…」）作为下一条 Chief step 发出，模型在新的一轮里读到。
 
-范围：本地只实现 `delete_todos/delete_agents/delete_secrets` 与 `set_secret/update_team`。原版另有 delete_skills/mcp_servers/providers/topics 与 add/update_mcp_server、add/update_provider、connect_app/github、create_external_project、send_feedback，未接入；Build 对话内的输入卡（原版 send_feedback）同样未接入。管理员限定（needs_admin）在单用户本地版不适用。
+范围：本地已实现原版七类删除确认动作与 `set_secret/update_team` 输入卡。其余输入动作 add/update_mcp_server、add/update_provider、connect_app/github、create_external_project、send_feedback 未接入；Build 对话内的输入卡（原版 send_feedback）同样未接入。管理员限定（needs_admin）在单用户本地版不适用。
 
 ### 检查点回退（阶段 5）
 
 原版依据：types:1464–1467（canRestoreInPhase）、1941–1951（RestoreCheckpoint）、2015–2027（pendingRestore/historyEpoch）、3572（restore_failed）；web 模块 718 postRestore（entry:70581）、消息恢复按钮（entry:166697）、版本菜单（模块 1441 entry:175165，`restoreMessageId`）及调用（entry:210325–210355）；机器 executeRestore（machine-dist.js:25400）、prepareConversationWorkspace restoreTo（executor workspace.ts:729：`reset --hard` + `clean -fd`）、truncateSessionFile（machine-dist.js:5476）、turnReport.sessionLeafEntryId（25286）；llms-full.txt「Conversations › Rewinding」「Plans and diffs」。窄模块 `packages/types/src/restore.ts`；服务端 `src/server/restore.ts`。
 
 - `POST /api/conversations/:buildId/restore {toMessageId, documentId?}` → `{ok:true, historyEpoch, restored, error?}`（不含 `status`，避免模块 718 轮询）。`toMessageId` 必须是某一轮的开头消息（用户消息或 `${runId}:system` 通知）；Build 最初的任务消息、未知 id 400 `invalid_restore_point`；AI 审核的修订锚点 `${reviewRunId}:revision` 等同回到审核通知之前。带 `documentId` 时须与该版本的恢复点一致，否则 409 `run_view_outdated`。
-- 仅 confirm/review/failed；有进行中轮次、合并或回退步骤时 409 `run_active`；已合并 409 `restore_submitted`；done 409 `restore_task_completed`；旧 Build 409 `SUPERSEDED_BUILD_ERROR`；Chief 主题 501 `restore_not_available`。
+- 仅 confirm/review/failed；有进行中轮次、合并或回退步骤时 409 `run_active`；已合并 409 `restore_submitted`；done 409 `restore_task_completed`；旧 Build 409 `SUPERSEDED_BUILD_ERROR`。Chief 回退使用同一路径，见下文。
 - 效果：该轮及之后的消息、steer、由这些轮产生的 plan/changes/question 文档删除；被删轮回答的问题卡清除 `answer/answeredAt` 重新打开。`runs` 截到该轮之前，被删轮移到本地 `rewoundRuns`（用量仍计入）。`planDocId/changesDocId` 指向保留的最新版本；`headSha` 为最后保留轮的 checkpoint（丢弃/失败轮为其起点），`diffHash` 按 git 重新计算；阶段由最后保留轮推出（失败轮 → failed，审核 → 其关口，merge → review）。`historyEpoch` +1。
 - 物理回退：Build 记录 `pendingRestore{commitSha, sessions{plan?,implement?}, at}`（本地扩展：每条 pi 会话轨一个叶子，null = 清空），随后立即在本机执行：只在 Build 自己的 worktree（数据目录 `worktrees/` 下、HEAD 在 `taskhive/<buildId>`）`reset --hard` + `clean -fd`，并把对应轨道最新的会话 JSONL 截到该叶子（找不到叶子则只留头部）。用户绑定的仓库、它检出的分支和其他 Build 不动。执行器在每轮结束时回报 `sessionLeafEntryId`，记在 BuildRun 上。失败时 `restored:false`（原版 `chat.restore_failed`：仅对话已回退），每个下一轮/合并/steer 入口先重试；未完成前新轮 409 `restore_pending`；连续 3 次失败后放弃并写 `restore_failed` 系统通知。启动时先完成被打断的回退。
 - `GET /api/documents/:id/versions`（Build 的 plan/changes）每个版本附 `restoreMessageId` = 产生该版本那一轮之后下一轮的开头消息；最新版本在对话继续之前没有（原版提示「已是最新版本」）。UI：用户消息与系统通知行上的恢复图标（RestoreIcon，entry:108895）+ 确认框，恢复后原消息回到输入框；版本菜单里的「恢复到…阶段，保留…v{n}」。
 
-范围：Chief 主题回退、跨机器延迟回退、外部运行时会话、Chief 代为回退、`pendingSessionResumeAt` 未接入。restoreMessageId 的服务端算法为重建。
+Chief 主题回退（本地扩展）：
+
+- `POST /api/conversations/:threadId/restore {toMessageId}` 返回同样的 `{ok,historyEpoch,restored,error?}`。仅接受该主题的普通用户轮次开头，不含执行中途的 steer 消息或 `automatic:true` 自动汇报提示；支持回到第一轮之前的空会话。传 assistant id、其他会话 id 或 documentId 为 400 `invalid_restore_point`，运行中为 409 `run_active`。
+- `/messages` 为 Chief 附加 `restoreMessageIds:string[]`，前端据此显示恢复按钮并在确认后把原文放回输入框。`history_restored{historyEpoch}` 会话事件通知其他窗口重新读取消息，团队 `chief_thread` 事件更新主题状态。
+- 删除目标轮及之后的消息、插话和生成文档；被删回答对应的问题卡重新打开。保留的确认/输入卡若已经决定，仍保持已决定，避免重复执行。工具已经完成的资源修改、任务、记忆、定时和用量不会撤销；确认框明确说明这个范围。
+- 新 Chief 助手消息持久化 `userMessageId/sessionLeafEntryId`；会话按保留轮的叶子截断。旧消息没有叶子时，以 pi JSONL 的时间戳寻找目标轮之前的检查点，不按可能重复的文本匹配。写入先创建同目录临时文件再原子替换。`pendingRestore{leaf,at}` 先持久化，启动及下一轮入口重试；检查点缺失时返回 `restored:false,error:'restore_session_missing'` 或在截断前拒绝，后续新轮次返回 409 `restore_pending`，不会带着已丢弃上下文继续运行。
+
+范围：跨机器延迟回退、外部运行时会话、Chief 代为回退与 `pendingSessionResumeAt` 未接入。Build 的 restoreMessageId 算法及 Chief 的本地恢复字段为重建。
 
 ### 本地机器登记（阶段 4）
 
@@ -296,11 +367,11 @@ Chief 提示加入「按用户明确要求设定定时、自己的主意先问�
 | `POST /api/machine/start`（本地） | bridge.start/takeOver 启动当前应用内执行器，不接管或停止外部 tds 进程。只对已有登记有效 |
 | `GET /api/machine/state`（本地） | bridge.getState/onState 的实时数据：idle/starting/running/stopping/stopped/error、machineId/teamId/teamName、实际运行数和版本；main 附加日志路径并每秒推送变化 |
 | `GET /api/teams/:t/machines[/:m]` | 裸机器数组/对象，团队内校验。isOnline 从当前 fork 已握手且登记已激活推导，不信任持久化的在线标志；硬件与资源来自 Node os/statfs，未知为 null；不会返回登记凭据 |
-| `PATCH /api/teams/:t/machines/:m` | name（1–100 字）、buildEnabled（布尔）、maxConcurrentTasks（1–100 或 null 不限）；只更新这些明确支持的设置，其余 400。关闭接单不终止已接受的轮次 |
+| `PATCH /api/teams/:t/machines/:m` | name（1–100 字）、buildEnabled（布尔）、maxConcurrentTasks（1–100 或 null 跟随全局）；只更新这些明确支持的设置，其余 400。关闭接单不终止已接受的轮次 |
 | `GET /api/teams/:t/machines/:m/activity` | `{tasks}`，来自真实 queued/running Todo 与 Chief；不提供虚构历史或远程任务 |
 | `DELETE /api/teams/:t/machines/:m` / `POST /api/machine/forget`（本地） | 有运行或准备任务时 409 machine_busy；否则移除登记、清空 Chief 机器选择，保留 Build、分支、文件、历史。发布 machine_delete{machineId,v,seq}；旧 token 不能激活新登记 |
 
-登记与策略更新使用事务，machine 事件携带新 v/seq。准备、握手、运行数量和退出通过执行器状态订阅发布。存储中只保存登记、策略与加密 token；当前硬件、资源和在线状态是运行时采样。应用重开会连接已激活的登记，连接失败仍显示离线；不会续跑或自动批准之前的任务。没有登记时兼容既有本机执行；登记后默认选择也要经过团队、在线、接单和容量检查。失败为 machine_not_found（404）或 machine_offline / machine_build_disabled / machine_at_capacity（409），均在模型/新轮次写入前拒绝；异步工作树准备后启动轮次时再次检查。
+登记与策略更新使用事务，machine 事件携带新 v/seq。准备、握手、运行数量和退出通过执行器状态订阅发布。存储中只保存登记、策略与加密 token；当前硬件、资源和在线状态是运行时采样。应用重开会连接已激活的登记，连接失败仍显示离线；不会续跑或自动批准之前的任务。没有登记时兼容既有本机执行；登记后默认选择也要经过团队、在线、接单和容量检查。失败为 machine_not_found（404）或 machine_offline / machine_build_disabled / machine_at_capacity（409），机器不存在、离线或关闭接单在初次受理时拒绝；容量满时任务进入持久队列，Chief 交互仍立即返回 machine_at_capacity。异步准备与排队派发前再次检查。
 
 Build.pinnedMachineId 保留显式选择；Build.machineId、BuildRun.machineId 和 Todo.machineId 记录实际机器。review 的机器可单独选择，并进入 reviewRequest 供重试使用；合并冲突轮使用 Build 机器；干净落地仍无需模型或机器启动。Chief 保存选择并在每轮开始检查，run_builds 按 machineId 分组；agents 返回真实可用机器。启动/审核/Chief 使用已有机器选择器，离线或关闭接单的机器不能点选。设备登记不设置 shellEnabled/computerUseEnabled，也不接云端机器、SSH、设备码认证、CLI 常驻服务或外部 Agent 运行时。
 
@@ -312,7 +383,7 @@ Build.pinnedMachineId 保留显式选择；Build.machineId、BuildRun.machineId 
 |---|---|---|
 | `skills[{id,name,description,updatedAt,files[{name,content}]}]` | AgentActor.skills 中本团队的技能行；原版只给文件元数据和签名下载 URL，本地直接内联存储的文件内容。缺 SKILL.md（不区分大小写）的技能跳过 | 每步写入 `<数据目录>/pi/step-skills/<stepId>/<skillId>/`（只读），SKILL.md 统一写作该名；作为 pi Skill（source `tds-skill`、scope `temporary`）经 `skillsOverride` 交给资源加载器（materializeSkills ~4365、createSession2 ~24942）。步骤结束即删除；执行器重启后的首个步骤前清理崩溃遗留。原版按 (id, updatedAt) 缓存 7 天，本地不缓存 |
 | `repoDir` | 任务/审核/合并轮为该轮的检出目录；Chief 无 | 仓库内 `.pi/skills`、`.agents/skills` 经 `additionalSkillPaths` 一并加载；同名时团队技能优先（repoSkillDirs/mergeSessionSkills ~5538）。其他用户级技能不加载（`noSkills`） |
-| `mcpServers[{id,label,slug,transport,url?,command?,args?}]` + `mcpServerCredentials[{id,credential}]` | AgentActor.mcpServers 中本团队、配置完整的连接；凭据在组装时解密：http → `{type:'http',headers}`，stdio → `{type:'stdio',env}`。解密失败的连接没有凭据项。所有轮次（含规划、审核、Chief）都带 | 会话打开前逐个连接（超时 15 s），`tools/list` 后每个工具注册为 pi 直接工具 `mcp__<slug>__<tool>`（截到 64 字符），并加入工具白名单；同名丢弃。无凭据、连接或列表失败只记警告（日志只含 slug 与错误），本轮没有该连接的工具，不使步骤失败（connectMcpServers ~4843、mcpToolDefinitions ~4894）。调用超时 60 s；isError/连接错误以工具文本返回模型（makeMcpTool ~4926）。stdio 进程只继承 HOME/LOGNAME/PATH/SHELL/TERM/USER（Windows 对应集合）与连接自身的 env，看不到执行器环境和密钥。步骤结束、停止、关闭时关闭连接（stdio 进程组 SIGTERM→SIGKILL）；停止发生在连接中途时放弃剩余连接 |
+| `mcpServers[{id,label,slug,transport,url?,command?,args?}]` + `mcpServerCredentials[{id,credential}]` | AgentActor.mcpServers 中本团队、配置完整的连接；凭据在组装时解密：http → `{type:'http',headers}`，stdio → `{type:'stdio',env}`。解密失败的连接没有凭据项。普通任务/审核与用户发起的 Chief 轮次按授权携带；自动只读汇报不注入这些能力 | 会话打开前逐个连接（超时 15 s），`tools/list` 后每个工具注册为 pi 直接工具 `mcp__<slug>__<tool>`（截到 64 字符），并加入工具白名单；同名丢弃。无凭据、连接或列表失败只记警告（日志只含 slug 与错误），本轮没有该连接的工具，不使步骤失败（connectMcpServers ~4843、mcpToolDefinitions ~4894）。调用超时 60 s；isError/连接错误以工具文本返回模型（makeMcpTool ~4926）。stdio 进程只继承 HOME/LOGNAME/PATH/SHELL/TERM/USER（Windows 对应集合）与连接自身的 env，看不到执行器环境和密钥。步骤结束、停止、关闭时关闭连接（stdio 进程组 SIGTERM→SIGKILL）；停止发生在连接中途时放弃剩余连接；工具列表也传递停止信号；关闭前等在途 notifications/cancelled 发送完成（最多 1 秒），之后即使服务不响应仍关闭 |
 | `secretEnv{NAME:value}` | 仅给带 `bash` 的步骤（执行、修改、合并冲突轮）。AgentActor.secrets 为 id 列表或 `['*']`（ALL_SECRETS）。可见范围：本团队的团队级密钥 + 本轮所属项目的密钥；同名时项目级覆盖团队级。按 id 授权时只取被授权的那一行。解密失败的密钥跳过 | 只经 bash 工具的 `spawnHook` 合并进子进程环境（~25124）；不进入提示、会话文件、MCP 进程 |
 | `secretNames` → 系统提示 | 与 `secretEnv` 同一集合的名称与说明 | 原版字段 `secretNames{name,description}`（types:4530）的提示措辞不可得；本地写成 `appendSystemPrompt` 末尾的一段自写说明（列出 `- NAME: 说明`，要求只按名称使用、不打印不写入文件），值不进入提示 |
 
@@ -353,7 +424,7 @@ Build.pinnedMachineId 保留显式选择；Build.machineId、BuildRun.machineId 
 
 创建 Agent：`POST /api/teams/:id/agents`，提交 `{displayName,provider,modelId,thinkingLevel,runtime?}`，返回至少 `{id}`。Agent actor 字段包括 `id,type:'agent',displayName,description,runtime,provider,modelId,thinkingLevel,avatarUrl,skills,mcpServers,secrets,locked`。更新 `PATCH` 同一实体路由，`DELETE` 删除后重新载入成员。
 
-Provider 创建：`POST /providers`，内置 API key 提交 `{kind:'builtin_api_key',providerId,apiKey,verify:boolean}`；自定义提交 `{kind:'custom',providerId,label,baseUrl,api,authHeader?,models,apiKey?,verify}`（模块 1122、1124，entry:128238、128752）。模型读取 `provider,modelId,label,contextWindow`。本地服务端不要把 API key 回传到前端。
+Provider 创建：`POST /providers`，内置 API key 提交 `{kind:'builtin_api_key',providerId,apiKey,verify:boolean}`；自定义提交 `{kind:'custom',providerId,label,baseUrl,api,authHeader?,models,apiKey?,verify}`（模块 1122、1124，entry:128238、128752）。模型读取 `provider,modelId,label,contextWindow`。本地服务端不回传 API key；`verify:true` 返回 501 `provider_verification_not_implemented`，实际模型探测与验证经桌面主进程桥接。
 
 Secret 创建：`POST /secrets` 提交 `{name,description,value,projectId?}`；更新 `PATCH /secrets/:id` 提交 `{description,value?}`；列表无需返回明文 value（entry:199949）。
 
@@ -419,7 +490,8 @@ Skill 上传：multipart `POST /api/skills` 或 `PUT /api/teams/:id/skills/:skil
 - 结果：todo 已关闭或开始时阶段竞争 → `skipped_busy`；规则与 todo 都无可用 Agent → `skipped_no_agent`；自动选择且登记的机器离线/关闭接单 → `skipped_offline`；本机并发已满 → `skipped_quota`（本地没有团队配额，用机器容量替代）；固定机器离线、未绑定仓库、模型未配置、todo 已删等 → `failed`（不跳过，与原版「pinned 规则立即失败」一致）。未登记机器时沿用既有本机执行。
 - 接管：上一 Build 仍在运行或停在 confirm/review 等关口时，新周期新建 Build 并停止旧轮（无 cancelledBy）；旧轮结束不再改动已指向新 Build 的 todo。正在落地或解决合并冲突时不接管，记 `skipped_busy`。
 - 删除项目时级联删除其规则（含孤儿规则，按 `projectId`）；删除 todo 不删规则，列表显示「任务已删除」供移除（原版行为）。
-- 未实现：失败邮件/收件箱通知（`schedule_failed`）、Chief 自动关注定时 todo、云端配额。
+- 已接通：定时派发失败生成本地 `schedule_failed` 通知；通过 Chief 创建/编辑规则时自动关注任务，已有关注保留，定时规则仍存在时保留持续关注。调度失败通知以 `lastFiredAt/lastOutcome/lastError` 去重，不把每次扫描重复记为失败。
+- 未实现：失败邮件、独立 Chief 定时唤醒和云端配额；本地通知列表位于设置 → 通知，`/inbox` 仍为工作台兼容重定向。
 
 ## 6. 设置与用量
 
@@ -427,12 +499,12 @@ Skill 上传：multipart `POST /api/skills` 或 `PUT /api/teams/:id/skills/:skil
 - `POST /api/teams` 提交 `{name}`，返回裸 Team（entry:206972）。
 - `PATCH /api/teams/:id` 接受 `{name}`、`{avatarStyle}`（entry:207159）。
 - `/api/teams/:id/plan` 返回对象；`limits` 为原版套餐字段集合。原版 free/pro 分支较多，本地版需集中变更，不能仅伪造一个未定义套餐名字。
-- `/api/teams/:id/runtime-usage/tokens?...` 返回 `{runtimes:[],days:[],week:Range,days30:Range,year:Range}`；区间键已对齐模块 1588 的 tabs。Range 读取 `from,to,runs,calls,total,byModel`，其中 `byModel:[]`，total 需有 `inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,costUsd`；返回 null 会一直显示骨架，不算页面成功加载（entry:203133）。
+- `/api/teams/:id/runtime-usage/tokens?...` 返回 `{runtimes:[],days:[],week:Range,days30:Range,year:Range}`；区间键已对齐模块 1588 的 tabs。Range 读取 `from,to,runs,calls,total,byModel`，`byModel` 按实际调用聚合（无数据时为空数组），total 含 `inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,costUsd`；返回 null 会一直显示骨架，不算页面成功加载（entry:203133）。
 - `GET /api/user/api-keys`、`GET /api/user/mcp-tools` 均返回裸数组（entry:204734）；前者实体读取 `id,name,prefix,mcpTools,gitScopes`，后者工具读取 `name` 等说明字段。`PATCH /api/user/api-keys/:id` 接受 `{mcpTools?:string[],gitScopes?:string[]}`；同路径 DELETE 吊销。`/api/push` 为通知设置子页依赖。
 
 ### 数据备份与恢复（阶段 5，TaskHive 独有，`src/server/backup.ts`、`backupFormat.ts`）
 
-原版数据在它的云端，没有面向用户的备份，因此这里没有原版契约可循；全部为本地设计。入口：设置 → 通用 → 「数据」（原版各设置页不变）。
+原版数据在它的云端，没有面向用户的备份，因此这里没有原版契约可循；全部为本地设计。入口：设置 → 通用 → 「数据」（新增本地数据区域）。
 
 - `GET /api/local/backup` → `{kdf:{name:'scrypt',N,r,p},cipher:'aes-256-gcm',minPasswordLength:10,extension:'.taskhive-backup',phase:'idle'|'creating'|'restoring'|'pending',pending|null,lastRestore|null,backupsDir,canRelaunch}`。
 - `POST /api/local/backup {password,confirmPassword}` → 201 `{name,size,createdAt,downloadUrl,documents,roots}`；文件名 `TaskHive-YYYY-MM-DD-HHmm.taskhive-backup`（本机时间）。400 `backup_password_required|backup_password_too_short|backup_password_mismatch|backup_password_too_long`，409 `backup_busy`。
@@ -501,4 +573,8 @@ Skill 上传：multipart `POST /api/skills` 或 `PUT /api/teams/:id/skills/:skil
 
 ## 8. 范围与未决项
 
-本清单静态读取了启动、资源、创建与设置消费点。没有运行原版远端服务，也没有原版数据库 schema。动态实体的完整字段、执行 SSE 事件、Git 返回结构、MCP 协议与 admin 数据仍须随阶段实现继续核实。所有“待实现”接口应提供明确非成功错误，禁止靠空对象制造成功结果。
+本地执行 SSE、Git、MCP 注入等已按上述契约实现，运行范围见 VALIDATION.md；未获得原版云端业务源码/数据库 schema，也未运行原版远端服务验收。原版字段与错误码有据可查的保留来源；本地新增行为、限制和重建值分别标注，不宣称恢复了原版服务端。
+
+当前未接入核对清单生成、任务主动联系 Chief、Chief 定时唤醒/主题简报、其余输入卡动作与可选工具授权对应的工具。Chief 章程提示注入与独立压缩模型选择已接通并通过真实 pi 长对话回归。PR/托管推送、云机器和 OAuth 仍在本地版排除范围。未实现的操作通常返回明确非成功错误；少数只读兼容端点（如 checklist、Agent tasks、skill history）仍返回空数组，仅代表无本地数据，不代表执行能力已实现。未知接口为 501，缺失实体为 404。
+
+七类确认卡和 Chief 回退已有真实 pi/SQLite/API 与桌面交互验收，具体结果见 VALIDATION.md；HTTP MCP JSON/SSE、会话/协议头、分页、认证轮换、失败和停止清理已专项验证。另用 DeepSeek `deepseek-flash` + 公共 DeepWiki 验证真实只读规划，其他模型/私有 MCP/OAuth 仍待联调。

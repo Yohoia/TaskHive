@@ -10,13 +10,13 @@
 // truncateSessionFile, machine-dist.js:5476). Locally the restore step runs right away on this
 // computer and, after a failure, again before the next turn, giving up after MAX_RESTORE_ATTEMPTS
 // with a restore_failed notice. Only the Build's own worktree and branch move: the bound repository,
-// its checked-out branch and every other Build are never touched. Chief topics are not rewound here.
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+// its checked-out branch and every other Build are never touched. Chief topics rewind their transcript and pi session via restoreChief below; resource effects remain.
+import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join, resolve, sep } from 'node:path';
 import { getStore } from './store';
-import { activeRunOf, RunError } from './runs';
+import { activeRunOf, emit, messagesOf, RunError } from './runs';
 import { changesIdentity } from './workspace';
 import { liveBuild, merging, publishBoth, saveTodo, systemMessage, type Publish } from './taskRuns';
 import { isReviewStep, restPhaseOf, STEP_DEF, trackOf, type ProducingStepKind } from '../../packages/types/src/build';
@@ -179,5 +179,90 @@ function truncateSession(dir: string, leaf: string | null): void {
 // Startup: a rewind interrupted between history truncation and the restore step lands now.
 export async function recoverRestores(): Promise<void> {
   for (const build of store().list<Row>('builds')) if (build.pendingRestore) await ensurePhysicalRestore(build.id);
+  for (const thread of store().list<Row>('threads')) if (thread.pendingRestore) ensureChiefRestore(thread.id);
 }
 export { runAnchorId };
+
+
+// Chief has no Git worktree: restore its transcript and persistent pi session, leaving effects
+// already performed by tools (created/deleted resources, memory, schedules) in place.
+export function chiefRestorePoints(threadId: string): string[] {
+  return messagesOf(threadId).filter(m => m.role === 'user' && m.origin !== 'steer' && !m.automatic).map(m => m.id);
+}
+function chiefSessionFile(threadId: string): string | undefined {
+  const dir = join(store().dataDir, 'pi', 'sessions', threadId);
+  if (!existsSync(dir)) return undefined;
+  return readdirSync(dir).filter(name => name.endsWith('.jsonl')).map(name => join(dir, name)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+}
+// New turns persist their exact leaf. Older histories use the pi entry timestamps before the
+// target user turn; do not match by content (the same message may have been sent several times).
+function chiefLeafBefore(threadId: string, target: Row, kept: Row[]): string | null {
+  const previous = [...kept].reverse().find(m => m.role === 'assistant');
+  if (previous && previous.sessionLeafEntryId !== undefined) return previous.sessionLeafEntryId;
+  const file = chiefSessionFile(threadId);
+  if (!file) { if (kept.some(m => m.role !== 'system')) throw new RunError(409, 'restore_session_missing'); return null; }
+  let leaf: string | null = null;
+  for (const line of readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(1)) {
+    const entry = JSON.parse(line);
+    if (typeof entry.id === 'string' && Date.parse(entry.timestamp) < target.createdAt) leaf = entry.id;
+  }
+  if (!leaf && kept.some(m => m.role !== 'system')) throw new RunError(409, 'restore_session_missing');
+  return leaf;
+}
+export function ensureChiefRestore(threadId: string, publish: Publish = () => {}): boolean {
+  const thread = store().get<Row>('threads', threadId);
+  if (!thread?.pendingRestore) return true;
+  if (activeRunOf(threadId)) return false;
+  try {
+    const file = chiefSessionFile(threadId); const leaf = thread.pendingRestore.leaf as string | null;
+    if (!file && leaf) throw new Error('restore_session_missing');
+    if (file) {
+      const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean);
+      const end = leaf ? lines.findIndex((line, index) => index > 0 && JSON.parse(line).id === leaf) : 0;
+      if (end < 0 || !lines.length) throw new Error('restore_session_missing');
+      // Atomic same-directory replacement: a failed write never leaves a half JSONL session.
+      const temp = `${file}.restore-tmp`;
+      writeFileSync(temp, lines.slice(0, end + 1).join('\n') + '\n', { mode: 0o600 });
+      renameSync(temp, file);
+    }
+    const next = store().put('threads', { ...thread, pendingRestore: null, restoreError: null, updatedAt: Date.now(), v: Number(thread.v ?? 0) + 1 });
+    publish(thread.teamId, 'chief_thread', next); return true;
+  } catch {
+    const next = store().put('threads', { ...thread, restoreError: 'restore_session_missing', v: Number(thread.v ?? 0) + 1 });
+    publish(thread.teamId, 'chief_thread', next); return false;
+  }
+}
+export function restoreChief(threadId: string, body: Body, publish: Publish): { ok: true; historyEpoch: number; restored: boolean; error?: string } {
+  const thread = store().get<Row>('threads', threadId);
+  if (!thread) throw new RunError(404, 'thread_not_found');
+  if (activeRunOf(threadId) || thread.activeRun) throw new RunError(409, 'run_active');
+  if (!ensureChiefRestore(threadId, publish)) throw new RunError(409, 'restore_pending');
+  const messages = messagesOf(threadId); const cut = messages.findIndex(m => m.id === body.toMessageId && m.role === 'user' && m.origin !== 'steer' && !m.automatic);
+  if (cut < 0 || body.documentId != null) throw new RunError(400, 'invalid_restore_point');
+  const kept = messages.slice(0, cut); const dropped = messages.slice(cut); const dropIds = new Set(dropped.map(m => m.id));
+  const leaf = chiefLeafBefore(threadId, messages[cut], kept);
+  const docs = store().list<Row>('documents').filter(d => d.buildId === threadId);
+  const reopened: Row[] = [];
+  const next = store().transaction(() => {
+    for (const message of dropped) store().delete('messages', message.id);
+    for (const steer of store().list<Row>('steers').filter(s => s.conversationId === threadId)) if (dropIds.has(steer.runId) || dropIds.has(steer.id) || steer.createdAt >= messages[cut].createdAt) store().delete('steers', steer.id);
+    for (const doc of docs) {
+      if (dropIds.has(doc.runId)) store().delete('documents', doc.id);
+      else if (doc.kind === 'question' && dropIds.has(doc.answerRunId)) {
+        const { answer: _a, answeredAt: _t, answerRunId: _r, ...rest } = doc;
+        reopened.push(store().put('documents', rest as Row));
+      }
+      // Decided confirm/input cards stay decided: rewinding chat never repeats their effects.
+    }
+    const last = [...kept].reverse().find(m => m.role === 'assistant');
+    const lastUser = [...kept].reverse().find(m => m.role === 'user');
+    return store().put('threads', { ...thread, historyEpoch: Number(thread.historyEpoch ?? 0) + 1,
+      pendingRestore: { leaf, at: Date.now() }, lastTurnAt: last?.createdAt ?? null, lastUserAt: lastUser?.createdAt ?? null,
+      lastTurnFailed: !!last?.isError, activeRun: false, updatedAt: Date.now(), v: Number(thread.v ?? 0) + 1 });
+  });
+  publish(thread.teamId, 'chief_thread', next);
+  for (const doc of reopened) publish(thread.teamId, 'document', doc);
+  const restored = ensureChiefRestore(threadId, publish);
+  emit(threadId, { type: 'history_restored', historyEpoch: next.historyEpoch });
+  return { ok: true, historyEpoch: next.historyEpoch, restored, ...(!restored ? { error: 'restore_session_missing' } : {}) };
+}

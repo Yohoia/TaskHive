@@ -5,9 +5,12 @@
 import { useEffect, type ReactNode } from 'react';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { useStore } from '../lib/store';
-import { loadMe, loadSession, loadTeamData, loadTeams, subscribeTeamStream, teamsStore } from '../lib/stores';
+import { loadMe, loadSession, loadTeamData, loadTeams, subscribeTeamStream, subscribeTeamEvents, teamsStore, userStore } from '../lib/stores';
 import { loadUnreadThreads } from '../lib/shell';
 import { ErrorBoundary } from './ErrorBoundary';
+import { desktopBridge } from '../lib/bridge';
+import { chiefHref } from '../lib/shell';
+import { toast } from '../lib/toast';
 
 export function AppProviders({ children }: { children: ReactNode }) {
   const { teamId } = useStore(teamsStore);
@@ -24,6 +27,15 @@ export function AppProviders({ children }: { children: ReactNode }) {
     void loadUnreadThreads(teamId);
     return subscribeTeamStream(teamId);
   }, [teamId]);
+  useEffect(() => subscribeTeamEvents(event => {
+    if (!teamId) return;
+    if (['notification', 'notifications_read', 'chief_thread_delete', 'reconnect'].includes(event.type)) void loadUnreadThreads(teamId);
+    if (event.type !== 'notification' || !event.doc) return;
+    const n = event.doc as { id: string; type: string; entityId: string; entityRef: { title: string }; snippet: string };
+    if (document.visibilityState === 'visible' && document.hasFocus()) toast.info(n.snippet.slice(0, 200), { id: n.id });
+    else if (userStore.get().me?.notificationPrefs?.push !== false) desktopBridge()?.notify({ id: n.id, title: n.entityRef.title, body: n.snippet,
+      href: n.type === 'chief_message' ? chiefHref(teamId, n.entityId) : `/app/todo/${n.entityId}` });
+  }), [teamId]);
 
   return (
     <ErrorBoundary>

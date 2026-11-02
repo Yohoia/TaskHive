@@ -74,6 +74,45 @@ test('documents: confirm and input cards (single use, secrets stay out of histor
     const bad = await chiefSay(`card fixture: delete_agents ${JSON.stringify({ agentIds: [agent.id] })}`);
     assert.match((await data(`/api/conversations/${thread.id}/messages`)).messages.find(m => m.id === bad).content, /runs this Chief/);
 
+    // All original confirm actions: proposal/cancel has no effects, delete grants are cleaned,
+    // stale/missing items report partial failures and other-team ids cannot be proposed.
+    const skill = await data('/api/skills', 'POST', { teamId: 'team-local', name: 'Disposable skill', description: 'fixture', files: [{ name: 'SKILL.md', content: '# Fixture' }] });
+    const connection = await data('/api/teams/team-local/mcp-servers', 'POST', { label: 'Disposable connection', slug: 'disposable', transport: 'stdio', command: 'false', args: [] });
+    await data(`/api/teams/team-local/agents/${agent.id}`, 'PATCH', { skills: [skill.id], mcpServers: [connection.id] });
+    for (const [tool, field, resource, collection] of [
+      ['delete_skills', 'skillIds', skill, 'skills'], ['delete_mcp_servers', 'serverIds', connection, 'mcp-servers'],
+    ]) {
+      const proposal = await card(tool, { [field]: [resource.id] });
+      assert.equal(JSON.parse(proposal.doc.content).action, tool); assert.ok(store.get(collection, resource.id));
+      await data(`/api/documents/${proposal.doc.id}/decision`, 'POST', { decision: 'cancel' });
+      assert.ok(store.get(collection, resource.id)); await chiefSay('Keep that resource.');
+      const confirm = await card(tool, { [field]: [resource.id] });
+      assert.deepEqual(await data(`/api/documents/${confirm.doc.id}/decision`, 'POST', { decision: 'confirm' }), { ok: true });
+      assert.equal(store.get(collection, resource.id), undefined);
+      assert.ok(!store.get('agents', agent.id)[collection === 'skills' ? 'skills' : 'mcpServers'].includes(resource.id));
+      await chiefSay('Resource deleted.');
+    }
+    const provider = await data('/api/teams/team-local/providers', 'POST', { kind: 'custom', providerId: 'disposable', label: 'Disposable provider', baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions', models: [{ id: 'unused' }] });
+    const providerCard = await card('delete_providers', { providerIds: [provider.id] });
+    assert.ok(store.get('providers', provider.id));
+    await data(`/api/documents/${providerCard.doc.id}/decision`, 'POST', { decision: 'confirm' });
+    assert.equal(store.get('providers', provider.id), undefined); await chiefSay('Provider deleted.');
+    const topic1 = (await data('/api/teams/team-local/chief/threads', 'POST')).thread;
+    const topic2 = (await data('/api/teams/team-local/chief/threads', 'POST')).thread;
+    store.put('messages', { id: 'topic-message', conversationId: topic1.id, content: 'owned', role: 'user', createdAt: Date.now() });
+    store.put('documents', { id: 'topic-doc', buildId: topic1.id, teamId: 'team-local', kind: 'question' });
+    const topicCard = await card('delete_topics', { topicIds: [topic1.id, topic2.id] });
+    await data(`/api/teams/team-local/chief/threads/${topic2.id}`, 'DELETE');
+    assert.deepEqual(await data(`/api/documents/${topicCard.doc.id}/decision`, 'POST', { decision: 'confirm' }), { ok: true, failed: [topic2.id] });
+    assert.equal(store.get('threads', topic1.id), undefined); assert.equal(store.get('messages', 'topic-message'), undefined); assert.equal(store.get('documents', 'topic-doc'), undefined);
+    assert.ok(store.get('threads', thread.id)); await chiefSay('Other topics deleted.');
+    const self = await chiefSay(`card fixture: delete_topics ${JSON.stringify({ topicIds: [thread.id] })}`);
+    assert.match(store.get('messages', self).content, /cannot delete itself/);
+    store.put('skills', { id: 'foreign-skill', teamId: 'foreign-team', name: 'Private skill', files: [] });
+    const foreign = await chiefSay('card fixture: delete_skills {"skillIds":["foreign-skill"]}');
+    assert.match(store.get('messages', foreign).content, /No skills/); assert.ok(store.get('skills', 'foreign-skill'));
+    assert.ok(teamStream.includes('chief_thread_delete'));
+
     // ── Input cards: secrets never enter messages, streams, logs or data files ──────────────
     const secret = `sk-fixture-${randomBytes(12).toString('hex')}`; const rotated = `rotated-${randomBytes(12).toString('hex')}`;
     const leak = await chiefSay(`card fixture: set_secret ${JSON.stringify({ name: 'STRIPE_KEY', value: 'pasted-into-chat' })}`);
@@ -109,6 +148,7 @@ test('documents: confirm and input cards (single use, secrets stay out of histor
     await data(`/api/documents/${team.doc.id}/input`, 'POST', { decision: 'submit', name: 'Edited name', charter: 'Edited charter.' });
     assert.equal((await data('/api/teams/team-local')).name, 'Edited name'); assert.equal((await data('/api/teams/team-local/chief')).chief.charter, 'Edited charter.');
     await chiefSay('Saved on the card: Team name, Charter.');
+    assert.match(text(seen.at(-1).messages.find(m => m.role === 'system').content), /## Team charter\nEdited charter\./, 'card changes reach the very next Chief turn');
     const cancelInput = await card('set_secret', { name: 'OTHER_KEY' });
     await data(`/api/documents/${cancelInput.doc.id}/input`, 'POST', { decision: 'cancel' }); assert.ok(!store.list('secrets').some(s => s.name === 'OTHER_KEY'));
     await chiefSay('Cancelled — secret OTHER_KEY was not changed.');
@@ -125,6 +165,63 @@ test('documents: confirm and input cards (single use, secrets stay out of histor
       assert.ok(!JSON.stringify(store.list('messages')).includes(value) && !JSON.stringify(store.list('documents')).includes(value));
     }
     assert.ok(!JSON.stringify(await data('/api/teams/team-local/secrets')).includes('encryptedValue'));
+
+    // Chief rewind: actual pi session truncation, not just hiding the transcript.
+    const rewindTopic = (await data('/api/teams/team-local/chief/threads', 'POST')).thread;
+    const rewindSteps = `/api/teams/team-local/chief/threads/${rewindTopic.id}/steps`;
+    const rewindPath = `/api/conversations/${rewindTopic.id}/restore`;
+    const chiefMessages = () => data(`/api/conversations/${rewindTopic.id}/messages`);
+    const say = async (content, clientMessageId) => {
+      const run = await data(rewindSteps, 'POST', { content, clientMessageId });
+      await until(async () => !(await chiefMessages()).activeRun, 'rewind topic idle'); return run;
+    };
+    await say('Chief retained baseline', 'baseline');
+    const discard = await say('Chief discarded branch', 'discard');
+    await say('Chief discarded tail', 'tail');
+    assert.ok((await chiefMessages()).restoreMessageIds.includes(`${rewindTopic.id}:discard`));
+    await refused(rewindPath, { toMessageId: discard.runId }, 400, 'invalid_restore_point');
+    await refused(rewindPath, { toMessageId: `${rewindTopic.id}:discard`, documentId: 'x' }, 400, 'invalid_restore_point');
+    const effect = await data('/api/projects/project-local/todos', 'POST', { title: 'Chief effects remain', spec: '' });
+    const rewind = await data(rewindPath, 'POST', { toMessageId: `${rewindTopic.id}:discard` });
+    assert.deepEqual([rewind.historyEpoch, rewind.restored], [1, true]);
+    assert.deepEqual((await chiefMessages()).messages.filter(m => m.role !== 'system').map(m => m.content), ['Chief retained baseline', 'Noted: Chief retained baseline']);
+    assert.ok(store.get('todos', effect.id), 'rewind never undoes previously executed effects');
+    await say('Chief history probe', 'probe');
+    const chiefProbe = seen.filter(body => text(body.messages.findLast(m => m.role === 'user')?.content) === 'Chief history probe').at(-1);
+    assert.match(JSON.stringify(chiefProbe.messages), /Chief retained baseline/);
+    assert.doesNotMatch(JSON.stringify(chiefProbe.messages), /Chief discarded/);
+    // Legacy histories (before session leaf metadata) rewind by pi timestamps.
+    const baseline = store.list('messages').find(m => m.conversationId === rewindTopic.id && m.role === 'assistant');
+    const { sessionLeafEntryId: _leaf, ...legacy } = baseline; store.put('messages', legacy);
+    await data(rewindPath, 'POST', { toMessageId: `${rewindTopic.id}:probe` });
+    await say('Chief legacy history probe', 'legacy');
+    const legacyProbe = seen.filter(body => text(body.messages.findLast(m => m.role === 'user')?.content) === 'Chief legacy history probe').at(-1);
+    assert.match(JSON.stringify(legacyProbe.messages), /Chief retained baseline/); assert.doesNotMatch(JSON.stringify(legacyProbe.messages), /Chief history probe/);
+    // Startup lands an interrupted session rewind; another topic remains intact.
+    const otherTopicMessages = (await data(`/api/conversations/${thread.id}/messages`)).messages.map(m => m.id);
+    store.put('threads', { ...store.get('threads', rewindTopic.id), pendingRestore: { leaf: null, at: 1 } });
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    assert.equal(store.get('threads', rewindTopic.id).pendingRestore, null);
+    assert.deepEqual((await data(`/api/conversations/${thread.id}/messages`)).messages.map(m => m.id), otherTopicMessages);
+    // A missing session leaf blocks new model turns, instead of silently continuing discarded
+    // context; startup/next-turn retries land the checkpoint once its file is repaired.
+    store.put('threads', { ...store.get('threads', rewindTopic.id), pendingRestore: { leaf: 'missing-checkpoint', at: 2 } });
+    await refused(rewindSteps, { content: 'Must not start with discarded context' }, 409, 'restore_pending');
+    assert.ok(!(await chiefMessages()).messages.some(m => m.content === 'Must not start with discarded context'));
+    assert.equal(store.get('threads', rewindTopic.id).restoreError, 'restore_session_missing');
+    store.put('threads', { ...store.get('threads', rewindTopic.id), pendingRestore: { leaf: null, at: 3 } });
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    assert.equal(store.get('threads', rewindTopic.id).pendingRestore, null);
+    // First turn can be rewound to empty; a fresh request sees no discarded context.
+    await data(rewindPath, 'POST', { toMessageId: `${rewindTopic.id}:baseline` });
+    assert.equal((await chiefMessages()).messages.length, 0);
+    await say('Chief fresh start', 'fresh');
+    const freshChief = seen.filter(body => text(body.messages.findLast(m => m.role === 'user')?.content) === 'Chief fresh start').at(-1);
+    assert.equal(freshChief.messages.filter(m => m.role === 'user').length, 1);
+    await data(rewindSteps, 'POST', { content: 'chief hold', clientMessageId: 'hold' });
+    await until(async () => (await chiefMessages()).activeRun, 'hold before rewind');
+    await refused(rewindPath, { toMessageId: `${rewindTopic.id}:fresh` }, 409, 'run_active');
+    await data(rewindSteps, 'DELETE'); await until(async () => !(await chiefMessages()).activeRun, 'hold stopped');
 
     // ── Checkpoint rewind ────────────────────────────────────────────────────────────────────
     const make = async (title, spec, withPlan) => {
@@ -157,7 +254,7 @@ test('documents: confirm and input cards (single use, secrets stay out of histor
     await refused(a.restore, { toMessageId: `${a.id}:task` }, 400, 'invalid_restore_point');
     await refused(a.restore, { toMessageId: 'nope' }, 400, 'invalid_restore_point');
     await refused(a.restore, { toMessageId: `${a.id}:u2`, documentId: planV1.id }, 409, 'run_view_outdated');
-    assert.equal((await request(`/api/conversations/${thread.id}/restore`, 'POST', { toMessageId: 'x' })).status, 501);
+    assert.equal((await request(`/api/conversations/${thread.id}/restore`, 'POST', { toMessageId: 'x' })).status, 400);
     // Message rewind: drop the implement revision; code, history and the implement session go back.
     const r1 = await data(a.restore, 'POST', { toMessageId: `${a.id}:u2` });
     assert.deepEqual([r1.historyEpoch, r1.restored, r1.error], [1, true, undefined]);

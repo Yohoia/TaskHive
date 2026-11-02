@@ -6,37 +6,15 @@
 
 > 本项目是 [Todos](https://todos.dev) 桌面应用（v0.1.23）的**本地复刻学习项目**：按原版契约与样式自行重写，不接入其云端付费、账号与遥测。仅供个人学习使用，与 Todos 无关联。
 
-## 界面
+## 界面与工作流
 
-真实运行截图（数据为本机测试任务，含不同开发阶段；当前完成范围见下方状态表）：
+- **工作台**：左侧 Chief 对话流，右侧四列看板，任务经 SSE 实时更新
+- **任务详情页**：对话、方案文档、真实 Diff 与运行历史都在一页
+- **独立 AI 审核**：独立审核者以只读会话审阅计划与代码，意见进入任务对话，成功后原 Agent 自动修订
+- **合并冲突自动解决**：冲突交由原 Agent 在私有工作树解决，生成新版 Diff 后回到人工关口，再次确认才落地
+- **最新（2026-11-02）**：Chief 关注任务、只读自动汇报与本地通知中心
 
-<p align="center">
-  <img src="./docs/screenshots/phase-c-local-workspace.png" width="100%" alt="工作台：左侧 Chief 对话流，右侧四列看板，任务经 SSE 实时更新">
-</p>
-
-**任务详情页** —— 对话、方案文档、真实 Diff 与运行历史都在一页：
-
-<p align="center">
-  <img src="./docs/screenshots/phase4-milestone2-task.png" width="100%" alt="任务详情：计划确认后执行，右侧变更面板显示 v3 版本 Diff（+2 −1）">
-</p>
-
-**独立 AI 审核** 与 **合并冲突自动解决**：
-
-<table>
-  <tr>
-    <td width="50%" align="center"><img src="./docs/screenshots/phase4-ai-review-live.png" width="100%" alt="AI 审核进行中：独立审核者以只读会话审阅计划与代码，意见进入对话"><br /><sub>AI 审核进行中（独立只读会话）</sub></td>
-    <td width="50%" align="center"><img src="./docs/screenshots/phase4-merge-resolution.png" width="100%" alt="合并冲突解决：Agent 在私有工作树解决冲突后生成新版 Diff，等待再次人工确认"><br /><sub>冲突自动解决后回到人工关口</sub></td>
-  </tr>
-</table>
-
-**最新功能（2026-11-02）**：Chief 关注任务与本地通知：
-
-<table>
-  <tr>
-    <td width="50%"><img src="./docs/screenshots/stage5-chief-watches.png" width="100%" alt="Chief 关注列表：按主题查看任务、打开任务与取消关注"></td>
-    <td width="50%"><img src="./docs/screenshots/stage5-local-notifications.png" width="100%" alt="本地通知列表：持久保存任务与 Chief 更新，支持跳转和全部已读"></td>
-  </tr>
-</table>
+界面截图在各阶段验证时生成、未随仓库长期保存；以上能力以 [验证记录](docs/VALIDATION.md) 的实际验收范围为准。
 
 ## 工作机制
 

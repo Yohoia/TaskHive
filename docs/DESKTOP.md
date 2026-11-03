@@ -97,7 +97,9 @@
 
 ## 打包（阶段 5）
 
-`npm run package` → `scripts/package.mjs`：完整构建、生成图标、调用 electron-builder 26.17.0（开发依赖，配置在 package.json 的 `build` 字段）输出 `release/mac-arm64/TaskHive.app`。原版 Todos.app 同样由 electron-builder 打包（包内 `app-update.yml` 与 `ElectronAsarIntegrity`）；本地版不使用原版的 Bundle ID、图标、签名身份和更新源，只做 ad-hoc 签名供本机使用。
+`npm run package` → `scripts/package.mjs`：完整构建后调用 electron-builder 26.17.0（开发依赖，配置在 package.json 的 `build` 字段），使用 [Figma 导出的 TaskHive.icns](../assets/macos/TaskHive.icns) 并输出 `release/mac-arm64/TaskHive.app`。原版 Todos.app 同样由 electron-builder 打包（包内 `app-update.yml` 与 `ElectronAsarIntegrity`）；本地版不使用原版的 Bundle ID、图标、签名身份和更新源，只做 ad-hoc 签名供本机使用。
+
+图标源自 [Figma 的 `Size=1024` 图层](https://www.figma.com/design/y1q5HC6vA409tJqhTWmkz0/TaskHive?node-id=46-2539)。导出的 SVG 包含外部画布；本地图标只保留 `Size=1024` 图组及其渐变和阴影定义，让圆角底板之外保持透明。
 
 ## 当前桌面能力与边界
 
@@ -139,7 +141,7 @@ questions.ts、QuestionCard.tsx 为自写本地适配；DocumentCard.tsx 从原 
 - 产品根目录分别运行 `npm install`、`npm --prefix src/renderer install`；`npm run dev` 构建后启动，`npm start` 只启动已有构建。缺少 renderer 依赖时构建脚本只拷贝 public 资源，不能视为可用的前端构建。
 - 默认端口 4317；桌面开发版与打包版使用相同应用名、单实例锁、数据位置与端口，需先退出另一实例。用 `TASKHIVE_PORT` 改端口，`TASKHIVE_USER_DATA` 隔离整个 Electron 用户目录，`TASKHIVE_DATA_DIR` 可单独指定服务数据目录。
 - macOS 默认 Electron 用户目录为 `~/Library/Application Support/TaskHive`，业务数据在其 `data/`；浏览器偏好/窗口状态在用户目录内。无窗口的 `npm run server` 默认数据目录为工程 `.data/`，也支持 `TASKHIVE_DATA_DIR`。更换 origin/端口会改变浏览器 localStorage 所属来源。
-- `npm run package` 仅支持 macOS，输出 `release/mac-arm64/TaskHive.app`，使用系统 qlmanage/sips/iconutil 生成图标。包内生产路径为 `out/` 与生产依赖，不读 `src/`；不用 asar，供执行器 ESM/wasm 使用真实路径。Next 生产配置由构建生成，并固定 output trace 根以适配项目目录外启动。
+- `npm run package` 仅支持 macOS，输出 `release/mac-arm64/TaskHive.app`，直接读取 `assets/macos/TaskHive.icns`。包内生产路径为 `out/` 与生产依赖，不读 `src/`；不用 asar，供执行器 ESM/wasm 使用真实路径。Next 生产配置由构建生成，并固定 output trace 根以适配项目目录外启动。
 - 当前包为 macOS 13+ / Apple Silicon、ad-hoc 签名，未做 Developer ID 公证、Intel/Windows/Linux 或升级卸载验收。若系统拦截，可在系统设置的隐私与安全性中允许。仅供本机个人学习，不发布；详细包内验收见 VALIDATION.md。包体约 1.1 GB，尚未裁剪。
 - 备份入口在设置 → 通用 → 数据。密码至少 10 字符，文件加密保存；恢复先验证再暂存，重启时替换业务数据目录，原目录保留安全副本。Electron 自动重启，独立服务返回 `restart_required` 后需手动重启。备份不含绑定仓库与 worktree，重建依赖现存仓库和分支。
 

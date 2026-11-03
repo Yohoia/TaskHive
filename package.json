@@ -52,7 +52,7 @@
     "copyright": "Personal study build \u2014 not for distribution",
     "directories": {
       "output": "release",
-      "buildResources": "out/build-resources"
+      "buildResources": "assets/macos"
     },
     "asar": false,
     "files": [
@@ -75,7 +75,7 @@
           ]
         }
       ],
-      "icon": "out/build-resources/icon.icns",
+      "icon": "TaskHive.icns",
       "category": "public.app-category.developer-tools",
       "minimumSystemVersion": "13.0",
       "identity": "-",

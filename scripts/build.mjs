@@ -11,6 +11,7 @@ await build({ ...shared, entryPoints: ['src/preload/index.ts'], outfile: 'out/pr
 await build({ ...shared, entryPoints: ['src/server/index.ts', 'src/server/cli.ts', 'src/server/api.ts', 'src/server/store.ts'], outdir: 'out/server', format: 'esm', packages: 'external' });
 // The local executor: a forked Node process; pi and its dependencies load from node_modules.
 await build({ ...shared, entryPoints: ['src/executor/index.ts'], outfile: 'out/executor/index.js', format: 'esm', packages: 'external' });
+await build({ ...shared, entryPoints: ['src/executor/mcpBridge.ts'], outfile: 'out/executor/mcpBridge.js', format: 'esm', packages: 'external' });
 
 // Renderer: the Expo web export (src/renderer → out/renderer, mounted at /app). When its
 // dependencies are not installed the placeholder assets ship instead so the shell still starts.

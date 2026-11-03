@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // Real pi + API + SQLite + Git + Streamable HTTP MCP. Only model output is scripted.
 // Protocol reference: https://modelcontextprotocol.io/specification/2025-11-25/basic/transports
 import test from 'node:test';
@@ -72,6 +73,7 @@ test('HTTP MCP: JSON/SSE, sessions, paging, credentials, failures, cancellation 
   const api = createServer((req, res) => void handleApi(req, res));
   try {
     const base = `http://127.0.0.1:${await listen(api)}`, mcpBase = `http://127.0.0.1:${await listen(mcp)}`, modelPort = await listen(model);
+    await enrollTestMachine(base);
     const call = async (path, method = 'GET', body) => { const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); const value = await res.json(); assert.ok(res.ok, `${path}: ${res.status} ${JSON.stringify(value)}`); return value; };
     const until = async (fn, label, timeoutMs = 12000) => { const deadline = Date.now() + timeoutMs; while (Date.now() < deadline) { const value = await fn(); if (value) return value; await wait(20); } assert.fail(label); };
     const team = '/api/teams/team-local';

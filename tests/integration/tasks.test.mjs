@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // Real pi tools and Git worktrees against a deterministic local model endpoint, driven through
 // the original build contracts (POST /api/projects/:p/builds, /api/builds/:b/steps|merge,
 // /api/documents/:id[/versions|/diff|/diff/file], /api/todos/:id/{complete,…}). No vendor
@@ -34,6 +35,7 @@ test('builds: plan → confirm → implement → changes diff → revisions → 
   const api = createServer((req, res) => { void handleApi(req, res); });
   try {
     const modelPort = await listen(model); const base = `http://127.0.0.1:${await listen(api)}`;
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => { const response = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: response.status, data: await response.json() }; };
     const data = async (path, method, body) => { const result = await request(path, method, body); assert.ok(result.status < 300, `${method ?? 'GET'} ${path} ${JSON.stringify(result)}`); return result.data; };
     const refused = async (path, method, body, status, error) => { const result = await request(path, method, body); assert.equal(result.status, status, `${path} ${JSON.stringify(result)}`); if (error) assert.equal(result.data.error, error); };
@@ -57,13 +59,13 @@ test('builds: plan → confirm → implement → changes diff → revisions → 
     }).catch(() => {});
 
     // ── Start guards ──
+    await data('/api/teams/team-local/providers', 'POST', { kind: 'custom', providerId: 'fixture', label: 'Fixture', baseUrl: `http://127.0.0.1:${modelPort}/v1`, api: 'openai-completions', apiKey: 'test-key', models: [{ id: 'task-model' }] });
     const todo = await createTodo('Small fixture task');
     await refused('/api/projects/project-local/builds', 'POST', { todoIds: [todo.id] }, 409, 'repository_not_bound');
     await refused('/api/projects/project-local/builds', 'POST', {}, 400, 'invalid_todoIds');
     assert.equal((await request('/api/projects/project-local/repository', 'POST', { localPath: directory })).status, 409);
     await data('/api/projects/project-local/repository', 'POST', { localPath: repo });
     await refused('/api/projects/project-local/builds', 'POST', { todoIds: [todo.id] }, 409, 'todo_agent_missing');
-    await data('/api/teams/team-local/providers', 'POST', { kind: 'custom', providerId: 'fixture', label: 'Fixture', baseUrl: `http://127.0.0.1:${modelPort}/v1`, api: 'openai-completions', apiKey: 'test-key', models: [{ id: 'task-model' }] });
     const agent = await data('/api/teams/team-local/agents', 'POST', { displayName: 'Test coder', provider: 'fixture', modelId: 'task-model' });
     const assign = row => data(`/api/todos/${row.id}`, 'PATCH', { assignment: { build: { agentId: agent.id } } });
     await assign(todo);
@@ -240,7 +242,7 @@ test('builds: plan → confirm → implement → changes diff → revisions → 
     await waitText(interruptedId);
     const interruptedPath = (await data(`/api/builds/${interruptedId}`)).worktreePath;
     assert.equal(readFileSync(join(interruptedPath, 'result.txt'), 'utf8'), 'first\n');
-    await closeStreams(); closeStore(); store = initializeStore(dataDir);
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base);
     const { recoverWorkspaceDiffs } = await import('../../out/server/index.js');
     await recoverWorkspaceDiffs();
     assert.equal(store.get('projects', 'project-local').localPath, realpathSync(repo));
@@ -262,7 +264,7 @@ test('builds: plan → confirm → implement → changes diff → revisions → 
     for (let i = 0; i < 100 && !existsSync(join(closingPath, 'shell-started.txt')); i++) await delay(25);
     assert.ok(existsSync(join(closingPath, 'shell-started.txt')));
     await closeStreams();
-    closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); await recoverWorkspaceDiffs();
     assert.equal(store.get('builds', closingId).errorMessage, 'executor_interrupted');
     assert.deepEqual(store.get('documents', store.get('builds', closingId).changesDocId).changesSummary.files.map(row => row.path), ['shell-started.txt']);
     await delay(2300);

@@ -15,6 +15,8 @@ import { closeMcpConnections, connectMcpServers, mcpToolDefinitions, type McpCon
 import { materializeSkills, mergeSessionSkills, removeStepSkills, repoSkillDirs, sweepStepSkills } from './skills';
 import { attachmentTool, prepareInput, userContent, type AttachmentScope } from './attachments';
 import { compactionExtension } from './compaction';
+import { runExternal } from './external';
+import { isExternalRuntime } from '../../packages/core/src/runtime';
 
 type Sdk = typeof import('@earendil-works/pi-coding-agent');
 type Session = Awaited<ReturnType<Sdk['createAgentSession']>>['session'];
@@ -108,7 +110,7 @@ async function runStep(step: ExecutorStep): Promise<void> {
   const frame = (body: ExecutorFrame) => send({ type: 'frame', stepId: step.stepId, frame: body });
   // The checkpoint a rewind truncates this conversation's session to (restore.ts).
   const leaf = () => (step.persistent && state.session ? { sessionLeafEntryId: state.session.sessionManager.getLeafId() ?? null } : {});
-  const finish = (result: Omit<ExecutorDone, 'durationMs'>) => send({ type: 'done', stepId: step.stepId, result: { ...result, retrySafe: !toolsStarted && !String(result.text ?? '').trim(), ...leaf(), durationMs: Date.now() - started } });
+  const finish = (result: Omit<ExecutorDone, 'durationMs'>) => send({ type: 'done', stepId: step.stepId, result: { ...result, retrySafe: result.retrySafe ?? (!toolsStarted && !String(result.text ?? '').trim()), ...leaf(), durationMs: Date.now() - started } });
 
   let settledText = '';
   let liveText = '';
@@ -119,6 +121,15 @@ async function runStep(step: ExecutorStep): Promise<void> {
   let summaryModel = { provider: step.agent.provider, modelId: step.agent.modelId };
   try {
     frame({ type: 'stage', stage: 'prepare', state: 'start' });
+    if (isExternalRuntime(step.runtime)) {
+      const result = await runExternal(step, { signal: state.preparing.signal, entries: state.entries, frame,
+        callTool: (name, params) => callServerTool(step.stepId, name, params, state.preparing.signal),
+        deliver: id => { if (state.entries.delete(id)) send({ type: 'steer_delivered', stepId: step.stepId, messageId: id }); },
+        idle: () => new Promise(resolveIdle => { state.settle = resolveIdle; send({ type: 'idle', stepId: step.stepId }); }),
+        setInterrupt: fn => { state.interruptBash = fn; },
+      });
+      finish(result); return;
+    }
     const sdk = await loadSdk();
     const runtime = await sdk.ModelRuntime.create({ credentials: memoryCredentials() as never, modelsPath: null, allowModelNetwork: false } as never);
     for (const provider of step.providers) {

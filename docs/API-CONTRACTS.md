@@ -276,7 +276,7 @@ Chief 团队工具（阶段 4，2026-10-31）：
 | --- | --- | --- |
 | `projects` | 原名（MCP） | 本团队项目：projectId、`[名称](project:id)`、绑定的本机仓库、默认分支、未完成数 |
 | `todos` | 原名（MCP） | 无 `id`：按项目分组列表，`projectId/phase[]/query/limit(≤500,默认50)/sort`，默认排除 done/closed；有 `id`：完整读取（阶段、负责人、Agent、最新 Build、全文 spec） |
-| `agents` | 原名（MCP；`runPresets` 未提供） | Agent id、名称、模型、思考档位、描述；本团队登记的机器 ID、在线/接单状态与运行数量 |
+| `agents` | 原名（MCP；包含 `runPresets`） | Agent id、名称、模型、思考档位、描述；本团队登记的机器 ID、在线/接单状态与运行数量 |
 | `conversation` | 原名（MCP） | 最新 Build：轮次与状态（含 `stopped by …`，cancellerNote types:3981）、计划 `[plan](doc:id)`、变更摘要、对话记录（每条≤2000 字、总量≤12000 字，保留最新）、进行中轮次（阶段、耗时、当前工具、最新文本）。原版的增量读取游标未实现 |
 | `create_todo` | 原名 | `{projectId,title,spec?}`，建 backlog todo（不启动）；`createdBy`=Chief 的 Agent、`ownerId`=本地用户、`sourceBuildId`=Chief id；10 分钟内相同建立返回原 todo；每 24 小时 100 个（ACCOUNT_TODO_DAILY_CAP）、项目未完成 400 个（MAX_OPEN_TODOS_PER_PROJECT）。自动关注到发起创建的主题 |
 | `update_todo` | 原名 | `{id,title?,spec?,tagIds?}`，规则同 PATCH `/api/todos/:id` |
@@ -409,7 +409,7 @@ Build.pinnedMachineId 保留显式选择；Build.machineId、BuildRun.machineId 
 | 接口 | 响应形状 / 读取字段 | 证据 |
 |---|---|---|
 | `GET /api/teams/:id/providers` | `{providers:[],presets:[]}` | 模块 1567，entry:198543 |
-| `GET /api/teams/:id/models` | `{models:[]}` | entry:198544 |
+| `GET /api/teams/:id/models` | `{models:[],recommended:null \| {provider,modelId}}`；本地按服务商创建时间、其模型顺序推荐第一个 | entry:198544；引导读取 recommended：entry:126497 |
 | `GET /api/teams/:id/machines` | 裸数组 | 模块 1076，entry:121611 |
 | `GET /api/teams/:id/machines/:machineId/activity` | `{tasks:[]}` | entry:196256 |
 | `GET /api/teams/:id/mcp-servers` | 裸数组 | entry:194635 |
@@ -424,7 +424,11 @@ Build.pinnedMachineId 保留显式选择；Build.machineId、BuildRun.machineId 
 
 创建 Agent：`POST /api/teams/:id/agents`，提交 `{displayName,provider,modelId,thinkingLevel,runtime?}`，返回至少 `{id}`。Agent actor 字段包括 `id,type:'agent',displayName,description,runtime,provider,modelId,thinkingLevel,avatarUrl,skills,mcpServers,secrets,locked`。更新 `PATCH` 同一实体路由，`DELETE` 删除后重新载入成员。
 
+团队设置：`/onboarding` 重定向 `/?setup=1`，全局设置弹窗计算已登记机器、模型、Agent 和项目状态。Chief 首次发送前要求三步全部完成，Build 启动只要求已有机器和模型；服务端在启动请求缺少机器或模型时兜底返回 `409 setup_required`，不产生消息或 Build。登记后临时离线仍返回 `machine_offline`，不回退为设置未完成。外部 CLI 尚未接入，当前只有 Pi 模型目录可满足运行时步骤。详细规则见 [ONBOARDING-SETUP-GAP.md](ONBOARDING-SETUP-GAP.md)。
+
 Provider 创建：`POST /providers`，内置 API key 提交 `{kind:'builtin_api_key',providerId,apiKey,verify:boolean}`；自定义提交 `{kind:'custom',providerId,label,baseUrl,api,authHeader?,models,apiKey?,verify}`（模块 1122、1124，entry:128238、128752）。模型读取 `provider,modelId,label,contextWindow`。本地服务端不回传 API key；`verify:true` 返回 501 `provider_verification_not_implemented`，实际模型探测与验证经桌面主进程桥接。
+
+本地设置状态同步：服务商创建/修改发布 `provider {doc,v}`，删除发布 `provider_delete {providerId}`，后者为资源行 id。设置层收到后重新拉取模型目录；事件与 HTTP 响应均过滤加密凭据。
 
 Secret 创建：`POST /secrets` 提交 `{name,description,value,projectId?}`；更新 `PATCH /secrets/:id` 提交 `{description,value?}`；列表无需返回明文 value（entry:199949）。
 
@@ -578,3 +582,12 @@ Skill 上传：multipart `POST /api/skills` 或 `PUT /api/teams/:id/skills/:skil
 当前未接入核对清单生成、任务主动联系 Chief、Chief 定时唤醒/主题简报、其余输入卡动作与可选工具授权对应的工具。Chief 章程提示注入与独立压缩模型选择已接通并通过真实 pi 长对话回归。PR/托管推送、云机器和 OAuth 仍在本地版排除范围。未实现的操作通常返回明确非成功错误；少数只读兼容端点（如 checklist、Agent tasks、skill history）仍返回空数组，仅代表无本地数据，不代表执行能力已实现。未知接口为 501，缺失实体为 404。
 
 七类确认卡和 Chief 回退已有真实 pi/SQLite/API 与桌面交互验收，具体结果见 VALIDATION.md；HTTP MCP JSON/SSE、会话/协议头、分页、认证轮换、失败和停止清理已专项验证。另用 DeepSeek `deepseek-flash` + 公共 DeepWiki 验证真实只读规划，其他模型/私有 MCP/OAuth 仍待联调。
+
+
+### 外部 Runtime 补齐（2026-11-02）
+
+- `GET /api/teams/:id/runtimes`、`POST .../runtimes/refresh` 返回本机四个 Runtime 的安装、版本、登录、模型、订阅窗口（`windows`）和账号摘要。`runtimeUsage` 中 `checkedAt` 是本地探测时间；数字缺失时为 `null` 或不提供窗口。
+- `POST /api/teams/:id/runtime-usage/refresh {runtime?, machineIds?}` 校验机器属于本团队，等待本地探测，返回 `{machines}`；空机器列表不刷新。不会发起模型对话。
+- `GET .../runtime-usage/tokens` 的 `runtimes` / `byModel[].runtime` 保留真实运行时，旧数据默认 Pi。
+- Agent 的 `runPresets` 为最多 8 项 `{id,runtime,provider,modelId,thinkingLevel}`；增删改通过现有 Agent POST/PATCH。任务 `assignment.plan/build` 支持 `{agentId,presetId?,thinkingLevel?}`，每轮重新解析，缺失/已删除预设回退默认；权限、记忆和技能保持 Agent 身份。
+- `PATCH /api/builds/:id {pinnedMachineId}` 允许在轮次之间修改/清空机器固定值；运行中、排队中、历史 Build 和不可用机器会拒绝，不热替换正在运行的回合。

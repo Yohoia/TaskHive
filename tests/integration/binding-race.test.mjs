@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -31,6 +32,7 @@ test('rebinding rechecks running tasks after async Git inspection', { timeout: 2
   let binding;
   try {
     const modelPort = await listen(model), base = `http://127.0.0.1:${await listen(server)}`;
+    await enrollTestMachine(base);
     const call = async (path, method = 'GET', body) => {
       const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
       return { status: res.status, data: await res.json() };

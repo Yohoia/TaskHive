@@ -1,8 +1,9 @@
 // Agent page, after the original's resources/agents/[id] (web-beautified entry module 1536): the
 // header (name, runtime · model · id, role description), tasks in progress, the default run
 // configuration (model, thinking level), default skills, and permissions (opt-in tools, team
-// secrets, connections). Every change saves on its own, as in the original. The runtime is the
-// built-in pi locally; the memory tab is components/memory/AgentMemories (module 1395).
+// secrets, connections). Every change saves on its own, as in the original. Admins switch the
+// runtime with the RuntimePicker (confirmed handoff, then the target runtime's first model); the
+// memory tab is components/memory/AgentMemories (module 1395).
 import { type ReactNode, useCallback, useEffect, useState } from 'react';
 import { Pressable, Text, TextInput, View } from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
@@ -22,6 +23,10 @@ import {
 } from '../../../lib/stores';
 import { bcp47, thinkingLabel, thinkingSelectOptions, useT, type TKey } from '../../../lib/i18n';
 import { resolveThinkingLevel, thinkingLevelsFor } from '../../../lib/thinking';
+import { allRuntimeModels, externalRuntimeOf, runtimeCatalog, runtimeIdOf, runtimeLabel as labelOfRuntime, runtimeNoteKey, type RuntimeId } from '../../../lib/runtimes';
+import { useMachines } from '../../../lib/machines';
+import { AgentRunPresets } from '../../../components/runtime/RunConfiguration';
+import { RuntimePicker, useRuntimeSwitch } from '../../../components/runtime/RuntimePicker';
 import {
   AGENT_CONFIGURABLE_TOOLS, AGENT_DESCRIPTION_MAX_CHARS, ALL_SECRETS, MAX_MCP_SERVERS_PER_AGENT, MAX_SKILLS_PER_BUILD,
 } from '../../../lib/resources';
@@ -85,6 +90,8 @@ export default function AgentDetailPage() {
   // The stat strip follows the memory tab's list (the original refetches the counts on leaving it).
   const onMemoryCount = useCallback((count: number) => setMemoryCount(count), []);
   const isAdmin = members.find(member => member.actorId === session?.esUserId)?.role !== 'member';
+  const { machines } = useMachines(teamId);
+  const runtimeSwitch = useRuntimeSwitch(models, machines);
 
   const skillIds = new Set(skills.map(skill => skill.id));
   const serverIds = new Set(mcpServers.map(server => server.id));
@@ -140,16 +147,24 @@ export default function AgentDetailPage() {
     return <PageShell title={t('agent_modal.heading')}><LoadingRow label={t('loading')} /></PageShell>;
   }
 
-  const levels = thinkingLevelsFor(models, agent);
+  // The pi catalog for the built-in runtime; an external runtime lists what its CLI reported.
+  const external = externalRuntimeOf(agent);
+  const catalog = runtimeCatalog(runtimeIdOf(agent), models, machines);
+  const levels = thinkingLevelsFor(allRuntimeModels(models, machines), agent);
   const levelList = levels ?? [];
   const thinkingValue = resolveThinkingLevel(agent.thinkingLevel, levels);
   const modelKnown = !!models && models.some(model => model.provider === agent.provider && (model.modelId ?? model.id) === agent.modelId);
-  const modelUnavailable = !!models && models.length > 0 && !!agent.provider && !modelKnown;
+  const modelUnavailable = !external && !!models && models.length > 0 && !!agent.provider && !modelKnown;
   const modelRetired = modelUnavailable && !!models?.some(model => model.provider === agent.provider);
   const locked = !!agent.locked || !!members.find(member => member.actorId === id && (member.actor as { locked?: boolean } | null)?.locked);
   const tools = (agent.tools ?? []).filter(tool => (AGENT_CONFIGURABLE_TOOLS as readonly string[]).includes(tool));
   const secretsOn = !!agent.secrets?.length;
-  const runtimeLabel = t('create_agent.runtime_pi');
+  const runtimeLabel = labelOfRuntime(t, agent.runtime);
+  const changeRuntime = async (runtime: RuntimeId) => {
+    if (runtime === runtimeIdOf(agent)) return;
+    const target = await runtimeSwitch.request(runtime);
+    if (target) await patch({ ...target });
+  };
 
   return (
     <PageShell title={agent.displayName || t('agent_modal.heading')}>
@@ -243,21 +258,25 @@ export default function AgentDetailPage() {
             </Section>
 
             <Section label={t('agent_modal.config_heading')} raised="z-10">
-              <InfoRow label={t('create_agent.runtime_label')}>
-                <Text className="text-sm text-content-secondary">{runtimeLabel}</Text>
+              <InfoRow label={t('create_agent.runtime_label')} raised="z-30">
+                {isAdmin ? <RuntimePicker value={agent.runtime} machines={machines} disabled={saving} onChange={runtime => void changeRuntime(runtime)} /> : <Text className="text-sm text-content-secondary">{runtimeLabel}</Text>}
               </InfoRow>
+              {external ? <Text className="bg-surface-secondary px-4 pb-3.5 pt-2.5 text-[11px] leading-4 text-content-dim">{t(runtimeNoteKey(external))}</Text> : null}
               <InfoRow label={t('fields.model')} raised="z-20">
-                {models && models.length > 0 ? (
+                {isAdmin && catalog.length > 0 ? (
                   <View className="w-64 max-w-full">
                     <Select
                       value={agent.provider && agent.modelId ? `${agent.provider}/${agent.modelId}` : ''}
-                      options={models.map(model => ({ value: `${model.provider}/${model.modelId ?? model.id}`, label: model.label ?? model.modelId ?? model.id ?? '', hint: model.provider }))}
+                      options={catalog.map(model => ({ value: `${model.provider}/${model.modelId ?? model.id}`, label: model.label ?? model.modelId ?? model.id ?? '', hint: external ? undefined : model.provider }))}
                       placeholder={agent.modelId || '—'}
                       disabled={saving}
                       onChange={value => {
-                        const model = models.find(row => `${row.provider}/${row.modelId ?? row.id}` === value);
+                        const model = catalog.find(row => `${row.provider}/${row.modelId ?? row.id}` === value);
                         if (!model || (model.provider === agent.provider && (model.modelId ?? model.id) === agent.modelId)) return;
-                        void patch({ provider: model.provider, modelId: model.modelId ?? model.id, thinkingLevel: null });
+                        const modelId = model.modelId ?? model.id;
+                        // An external runtime keeps a thinking level the new model also offers (module 1536).
+                        const keep = !!external && !!agent.thinkingLevel && (model.supportedThinkingLevels ?? []).includes(agent.thinkingLevel);
+                        void patch({ provider: model.provider, modelId, ...(keep ? {} : { thinkingLevel: null }) });
                       }}
                     />
                   </View>
@@ -286,6 +305,8 @@ export default function AgentDetailPage() {
                 )}
               </InfoRow>
             </Section>
+
+            <AgentRunPresets agent={agent} models={models} machines={machines} disabled={saving} readOnly={!isAdmin} onPatch={patch} />
 
             <Section label={t('agent_modal.skills_heading')}>
               <View className="gap-2 px-4 py-3.5">
@@ -357,6 +378,7 @@ export default function AgentDetailPage() {
         )}
       </View>
 
+      {runtimeSwitch.dialog}
       {confirmDelete ? (
         <ConfirmDialog
           title={t('agent_modal.remove_title')}

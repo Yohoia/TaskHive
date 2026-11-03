@@ -17,20 +17,26 @@
     "typecheck": "tsc --noEmit",
     "typecheck:renderer": "npm --prefix src/renderer run typecheck",
     "dev:original": "node scripts/serve-original.mjs",
-    "test": "node --test tests/unit/*.test.mjs tests/integration/*.test.mjs",
+    "test": "TASKHIVE_RUNTIME_DISCOVERY=override node --test tests/unit/*.test.mjs tests/integration/*.test.mjs",
     "test:e2e": "npm run build && electron tests/e2e/smoke-electron.cjs",
     "test:task": "npm run build && electron tests/e2e/smoke-task.cjs",
     "test:routes": "npm run build && electron tests/e2e/smoke-routes.cjs",
     "test:live": "node tests/e2e/smoke-live.mjs",
     "test:live:packaged": "TASKHIVE_LIVE_PACKAGED=1 node tests/e2e/smoke-live.mjs",
-    "package": "node scripts/package.mjs"
+    "package": "node scripts/package.mjs",
+    "test:runtime:live": "node tests/e2e/smoke-runtime-live.mjs",
+    "test:runtime:live:packaged": "TASKHIVE_LIVE_PACKAGED=1 node tests/e2e/smoke-runtime-live.mjs",
+    "test:create-agent": "npm run build && electron tests/e2e/smoke-create-agent.cjs"
   },
   "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.316",
     "@earendil-works/pi-ai": "1.0.0",
     "@earendil-works/pi-coding-agent": "1.0.0",
+    "@modelcontextprotocol/sdk": "1.29.0",
     "next": "16.4.3",
     "react": "19.2.3",
-    "react-dom": "19.2.3"
+    "react-dom": "19.2.3",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
@@ -43,7 +49,7 @@
   "build": {
     "appId": "local.taskhive.desktop",
     "productName": "TaskHive",
-    "copyright": "Personal study build — not for distribution",
+    "copyright": "Personal study build \u2014 not for distribution",
     "directories": {
       "output": "release",
       "buildResources": "out/build-resources"

@@ -56,6 +56,9 @@ async function run(win) {
     const project = await call('/api/projects', { teamId: 'team-local', name: 'Smoke project' });
     const todo = await call('/api/projects/' + project.id + '/todos', { title: 'Smoke todo', spec: 'Route check' });
     const agent = await call('/api/teams/team-local/agents', { displayName: 'Smoke agent' });
+    // Route screenshots must exercise the page, after the separately tested first-run setup.
+    // No model is invoked by this sweep.
+    await call('/api/teams/team-local/providers', { kind: 'custom', providerId: 'route-fixture', baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions', models: [{ id: 'route-model' }] });
     const skill = await call('/api/skills', { teamId: 'team-local', name: 'smoke-skill', files: [{ name: 'SKILL.md', content: '# Smoke' }] });
     const members = await call('/api/teams/team-local/members');
     return JSON.stringify({ project: project.id, todo: todo.id, agent: agent.id, skill: skill.id, member: members[0].actorId ?? members[0].id, doc: 'missing-doc' });

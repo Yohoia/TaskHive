@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // Schedules (定时) end to end with an injected clock: the original's /api/schedules shapes and
 // errors, next runs in the owner's timezone (DST included), the sweep firing a direct build through
 // the original builds trigger (triggerSource 'schedule'), takeover of an unfinished build, the skip
@@ -68,6 +69,7 @@ test('schedules: CRUD and validation, tz/DST next runs, firing, takeover, skips,
   try {
     const chiefPort = await listen(chief); const modelPort = await listen(model);
     const base = `http://127.0.0.1:${await listen(api)}`;
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => { const response = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: response.status, data: await response.json() }; };
     const data = async (path, method, body) => { const result = await request(path, method, body); assert.ok(result.status < 300, `${method ?? 'GET'} ${path} ${JSON.stringify(result)}`); return result.data; };
     const refused = async (path, method, body, status, error) => { const result = await request(path, method, body); assert.equal(result.status, status, `${path} ${JSON.stringify(result)}`); assert.equal(result.data.error, error); };
@@ -227,6 +229,7 @@ test('schedules: CRUD and validation, tz/DST next runs, firing, takeover, skips,
 
     // ── No machine online: automatic skips (skipped_offline); a pinned rule fires and fails on the spot ──
     const d = await createTodo('Machine-bound task'); await assign(d);
+    await data('/api/machine/forget', 'POST');
     const identity = await data('/api/machine/identity');
     const machine = await data('/api/machine/enroll', 'POST', { ...identity, teamId: 'team-local' }); // enrolled, never activated: offline
     const auto = await data('/api/schedules', 'POST', { todoId: d.id, kind: 'hourly', minute: 40, tz: SH });
@@ -247,7 +250,7 @@ test('schedules: CRUD and validation, tz/DST next runs, firing, takeover, skips,
     assert.equal(morning.nextRunAt, Date.UTC(2026, 10, 3, 1, 0));
     await closeStreams(); closeStore();
     now = Date.UTC(2026, 10, 5, 2, 0); // three mornings later, 10:00 Shanghai
-    store = initializeStore(dataDir); startSchedules({ now: clock, timers: false });
+    store = initializeStore(dataDir); await enrollTestMachine(base); startSchedules({ now: clock, timers: false });
     assert.equal(store.get('schedules', morning.id).nextRunAt, morning.nextRunAt, 'persisted across the restart');
     await sweepSchedules();
     const caught = store.get('schedules', morning.id);

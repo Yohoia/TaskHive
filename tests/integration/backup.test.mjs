@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // TaskHive-only password-encrypted backup and restore (src/server/backup.ts, backupFormat.ts) end to
 // end on real data: Chief and Build turns through the forked executor and pi on a deterministic
 // local endpoint, then backup → restore → simulated restart (the same startup steps index.ts runs).
@@ -77,11 +78,12 @@ test('backup and restore: round trip, secrets, tampering, active-run refusal, sa
   try {
     const port = await listen(model);
     const base = `http://127.0.0.1:${await listen(api)}`;
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => { const r = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: r.status, data: r.status === 204 ? null : await r.json() }; };
     const data = async (path, method, body) => { const r = await request(path, method, body); assert.ok(r.status < 300, `${method ?? 'GET'} ${path} ${JSON.stringify(r)}`); return r.data; };
     const until = async (fn, label) => { for (let i = 0; i < 600; i++) { const v = await fn(); if (v) return v; await delay(25); } assert.fail(label); };
     const restore = async (bytes, password = PASSWORD) => { const r = await fetch(`${base}/api/local/backup/restore`, { method: 'POST', headers: { 'content-type': 'application/octet-stream', 'x-taskhive-backup-password': Buffer.from(password).toString('base64') }, body: bytes }); return { status: r.status, data: await r.json() }; };
-    const restart = async () => { await closeStreams(); const dir = getStore().dataDir; closeStore(); applyPendingRestore(dir); initializeStore(dir); await finishRestore(); startSchedules({ timers: false }); };
+    const restart = async () => { await closeStreams(); const dir = getStore().dataDir; closeStore(); applyPendingRestore(dir); initializeStore(dir); await finishRestore(); await enrollTestMachine(base); startSchedules({ timers: false }); };
     const team = '/api/teams/team-local';
 
     // ── Data in every area ──

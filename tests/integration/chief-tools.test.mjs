@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // The chief's team tools end to end: a real chief turn (forked executor, pi) on a deterministic
 // local OpenAI-compatible endpoint that answers with scripted tool calls. Each call travels over
 // the executor IPC to the server's dispatcher and acts through the same route functions as the UI;
@@ -14,7 +15,7 @@ import { modelServer } from './task-model.mjs';
 
 const root = resolve(fileURLToPath(new URL('../../', import.meta.url)));
 process.env.TASKHIVE_EXECUTOR_ENTRY = join(root, 'out/executor/index.js');
-const { handleApi, closeStreams } = await import('../../out/server/api.js');
+const { handleApi, closeStreams, startChiefFollowups } = await import('../../out/server/api.js');
 const { initializeStore, closeStore } = await import('../../out/server/store.js');
 const listen = server => new Promise((ok, fail) => { server.once('error', fail); server.listen(0, '127.0.0.1', () => ok(server.address().port)); });
 const delay = ms => new Promise(done => setTimeout(done, ms));
@@ -75,6 +76,9 @@ test('chief team tools: read, create, run, confirm, cancel, complete, refuse, te
   try {
     const chiefPort = await listen(chief); const taskPort = await listen(task);
     const base = `http://127.0.0.1:${await listen(api)}`;
+    // This suite drives Chief turns itself; timed auto-wakes are covered in followups.test.
+    startChiefFollowups({ timers: false });
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => { const response = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: response.status, data: await response.json() }; };
     const data = async (path, method, body) => { const result = await request(path, method, body); assert.ok(result.status < 300, `${method ?? 'GET'} ${path} ${JSON.stringify(result)}`); return result.data; };
     const waitPhase = async (todoId, phase) => { let todo; for (let i = 0; i < 400; i++) { todo = await data(`/api/todos/${todoId}`); if (todo.phase === phase) return todo; await delay(50); } assert.fail(`Expected ${phase}: ${JSON.stringify(todo)}`); };

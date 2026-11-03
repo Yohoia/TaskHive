@@ -6,7 +6,7 @@ import { useMachines } from '../../lib/machines';
 // checkbox (module 1454 useCompleteTodosConfirm on module 1000's merge probe), the stop
 // confirmation with the discard option (module 1453 DiscardChoice) and the run history (module
 // 1624 BuildHistoryModal). Machine choice uses the enrolled local worker.
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import Svg, { Circle } from 'react-native-svg';
@@ -21,22 +21,19 @@ import {
 import { useT } from '../../lib/i18n';
 import { relativeTime } from '../../lib/relTime';
 import { useStore } from '../../lib/store';
-import { membersStore, projectsStore, type Actor } from '../../lib/stores';
+import { fetchModels, membersStore, projectsStore, type Actor, type AgentActor, type TeamModel } from '../../lib/stores';
 import { dismiss, toast } from '../../lib/toast';
-import { Button, Checkbox, Modal } from '../ui';
+import { SetupRequiredError } from '../../lib/setup';
+import { Button, Checkbox, Modal, Select } from '../ui';
 import { Icon } from '../icons';
 import { ActorAvatar } from './ActorAvatar';
 import { PickList } from './Assignment';
 
+import { agentWithPreset, composeAssignment, withSlotConfig } from '../../../../packages/core/src/runConfig';
+import { RunSelection, machinesForConfig } from '../runtime/RunConfiguration';
+import type { BuildDoc } from '../../lib/builds';
 type Slot = 'plan' | 'build';
 
-function composeAssignment(current: AgentAssignment | null | undefined, buildAgentId: string | null, planAgentId: string | null): AgentAssignment | null {
-  if (!buildAgentId) return null;
-  return {
-    build: { ...(current?.build ?? {}), agentId: buildAgentId },
-    ...(planAgentId ? { plan: { ...(current?.plan ?? {}), agentId: planAgentId } } : {}),
-  };
-}
 
 function Toggle({ on, label, onToggle }: { on: boolean; label: string; onToggle: () => void }) {
   return (
@@ -49,15 +46,16 @@ function Toggle({ on, label, onToggle }: { on: boolean; label: string; onToggle:
   );
 }
 
-function AgentSlotCard({ label, actor, emptyLabel, onPick }: { label: string; actor: Actor | null; emptyLabel: string; onPick: () => void }) {
+function AgentSlotCard({ label, actor, emptyLabel, onPick, children, layer = 20 }: { label: string; actor: Actor | null; emptyLabel: string; onPick: () => void; children?: ReactNode; layer?: number }) {
   return (
-    <View className="gap-1.5">
+    <View className="gap-1.5" style={{ zIndex: layer }}>
       <Text className="text-[11px] font-medium text-content-tertiary">{label}</Text>
       <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPick} className="flex-row items-center gap-2.5 rounded-lg border border-line px-3 py-2.5 hover:bg-surface-hover">
         <ActorAvatar actor={actor} size="sm" />
         <Text className={`min-w-0 flex-1 text-sm ${actor ? 'text-content' : 'text-content-tertiary'}`} numberOfLines={1}>{actor ? actorName(actor) : emptyLabel}</Text>
         <View className="text-content-dim"><Icon name="chevronRight" size={12} /></View>
       </Pressable>
+      {children}
     </View>
   );
 }
@@ -85,7 +83,9 @@ export function StartBuildSheet({ todo, onClose, onStarted }: {
   const projects = useStore(projectsStore);
   const project = projects.find(row => row.id === todo.projectId);
   const { machines } = useMachines(project?.teamId ?? null);
-  const agents = members.filter(row => row.memberType === 'agent' && row.actor).map(row => row.actor!);
+  const agents = members.filter(row => row.memberType === 'agent' && row.actor).map(row => row.actor as AgentActor);
+  const [models, setModels] = useState<TeamModel[] | null>(null);
+  useEffect(() => { if (project?.teamId) void fetchModels(project.teamId).then(setModels); }, [project?.teamId]);
   const [assignment, setAssignment] = useState<AgentAssignment | null>(todo.assignment ?? null);
   const [split, setSplit] = useState(!!todo.assignment?.plan);
   const [withChecklist, setWithChecklist] = useState(false);
@@ -98,6 +98,9 @@ export function StartBuildSheet({ todo, onClose, onStarted }: {
   const planAgentId = assignment?.plan?.agentId ?? null;
   const slotAgentId = (slot: Slot) => (slot === 'plan' ? planAgentId ?? buildAgentId : buildAgentId);
   const findAgent = (id: string | null) => agents.find(agent => agent.id === id) ?? null;
+  const configuredBuild = findAgent(buildAgentId);
+  const eligibleMachines = machinesForConfig(machines ?? [], configuredBuild && agentWithPreset(configuredBuild, assignment?.build.presetId));
+  useEffect(() => { if (machineId && machines && !eligibleMachines.some(row => row.id === machineId)) setMachineId(null); }, [machineId, machines, assignment, agents]);
   // Local adaptation: a run needs the project bound to a local Git folder.
   const unbound = !project?.localPath;
   const disabled = !!busy || !buildAgentId || unbound;
@@ -110,6 +113,12 @@ export function StartBuildSheet({ todo, onClose, onStarted }: {
   const pickAgent = (slot: Slot, agentId: string) => {
     changeAssignment(slot === 'plan' ? composeAssignment(assignment, buildAgentId ?? agentId, agentId) : composeAssignment(assignment, agentId, planAgentId));
     setView({ kind: 'main' });
+  };
+
+  const slotCard = (slot: Slot, label: string) => {
+    const actor = findAgent(slotAgentId(slot));
+    const selection = assignment?.[slot] ?? assignment?.build;
+    return <AgentSlotCard label={label} actor={actor} layer={slot === 'plan' ? 30 : 20} emptyLabel={t('todos.select_agent')} onPick={() => setView({ kind: 'agent', slot })}>{actor && <RunSelection agent={actor} selection={selection} models={models} machines={machines} onChange={patch => { if (assignment) changeAssignment(withSlotConfig(assignment, slot, patch)); }} />}</AgentSlotCard>;
   };
 
   const retryTurn = async (buildId: string) => {
@@ -136,6 +145,8 @@ export function StartBuildSheet({ todo, onClose, onStarted }: {
       toast.success(t('queue_waiting'), { id });
     } catch (error) {
       if (buildId) onStarted?.(buildId, startsWithPlan(mode));
+      // The setup gate already opened the setup modal: no second, error-toast answer.
+      if (error instanceof SetupRequiredError) { dismiss(id); return; }
       toast.error(localizeApiError(t, error), { id });
     } finally {
       setBusy(false);
@@ -181,11 +192,11 @@ export function StartBuildSheet({ todo, onClose, onStarted }: {
         <View className="gap-3">
           {split ? (
             <>
-              <AgentSlotCard label={t('todos.plan_agent')} actor={findAgent(slotAgentId('plan'))} emptyLabel={t('todos.select_agent')} onPick={() => setView({ kind: 'agent', slot: 'plan' })} />
-              <AgentSlotCard label={t('todos.build_agent')} actor={findAgent(buildAgentId)} emptyLabel={t('todos.select_agent')} onPick={() => setView({ kind: 'agent', slot: 'build' })} />
+              {slotCard('plan', t('todos.plan_agent'))}
+              {slotCard('build', t('todos.build_agent'))}
             </>
           ) : (
-            <AgentSlotCard label={t('todos.agent_label')} actor={findAgent(buildAgentId)} emptyLabel={t('todos.select_agent')} onPick={() => setView({ kind: 'agent', slot: 'build' })} />
+            slotCard('build', t('todos.agent_label'))
           )}
           {agents.length === 0 ? <Text className="text-xs text-content-tertiary">{t('todos.no_agents_in_team')}</Text> : null}
           {unbound ? (
@@ -194,7 +205,7 @@ export function StartBuildSheet({ todo, onClose, onStarted }: {
               <Button small onPress={() => { onClose(); router.push(`/project/${todo.projectId}/settings`); }}>{t('repository_bind')}</Button>
             </View>
           ) : null}
-          {machines?.length ? <View><Text className="mb-1 text-xs text-content-tertiary">{t('todos.select_machine')}</Text><MachinePickList machines={machines} selectedMachineId={machineId} onSelect={setMachineId} /></View> : null}
+          {machines?.length ? <View><Text className="mb-1 text-xs text-content-tertiary">{t('todos.select_machine')}</Text><MachinePickList machines={eligibleMachines} selectedMachineId={machineId} onSelect={setMachineId} /></View> : null}
           <View>
             <Toggle
               label={t('todos.split_agents')}
@@ -216,6 +227,50 @@ export function StartBuildSheet({ todo, onClose, onStarted }: {
       )}
     </Modal>
   );
+}
+
+// Changes apply to the next turn; the running turn always keeps its captured configuration.
+export function SwitchRunnerSheet({ todo, build, teamId, onClose, onSaved }: { todo: Todo; build: BuildDoc; teamId: string; onClose: () => void; onSaved: () => void }) {
+  const { t } = useT();
+  const members = useStore(membersStore);
+  const agents = members.filter(row => row.memberType === 'agent' && row.actor).map(row => row.actor as AgentActor);
+  const { machines } = useMachines(teamId);
+  const [models, setModels] = useState<TeamModel[] | null>(null);
+  const [assignment, setAssignment] = useState(todo.assignment ?? null);
+  const [machineId, setMachineId] = useState(build.pinnedMachineId ?? null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => { void fetchModels(teamId).then(setModels); }, [teamId]);
+  const slot: Slot = ['queued', 'planning', 'confirm', 'plan_reviewing'].includes(todo.phase) && assignment?.plan ? 'plan' : 'build';
+  const selection = assignment?.[slot] ?? assignment?.build;
+  const actor = agents.find(row => row.id === selection?.agentId) ?? null;
+  const configured = actor && agentWithPreset(actor, selection?.presetId);
+  const eligible = machinesForConfig(machines ?? [], configured);
+  const locked = ['queued', ...BUSY_PHASES].includes(todo.phase) || !!build.queue;
+  const changed = JSON.stringify(assignment) !== JSON.stringify(todo.assignment ?? null) || machineId !== (build.pinnedMachineId ?? null);
+  const clearIneligible = (next: AgentAssignment | null) => {
+    setAssignment(next);
+    const nextSelection = next?.[slot] ?? next?.build;
+    const nextActor = agents.find(row => row.id === nextSelection?.agentId);
+    if (machineId && nextActor && !machinesForConfig(machines ?? [], agentWithPreset(nextActor, nextSelection?.presetId)).some(row => row.id === machineId)) setMachineId(null);
+  };
+  const save = async () => {
+    setSaving(true);
+    try {
+      if (machineId !== (build.pinnedMachineId ?? null)) await api(`/api/builds/${build.id}`, { method: 'PATCH', body: { pinnedMachineId: machineId } });
+      if (JSON.stringify(assignment) !== JSON.stringify(todo.assignment ?? null)) await api(`/api/todos/${todo.id}`, { method: 'PATCH', body: { assignment } });
+      toast.success(t('todos.switch_runner_saved')); onSaved(); onClose();
+    } catch (error) { toast.error(localizeApiError(t, error)); onSaved(); }
+    finally { setSaving(false); }
+  };
+  return <Modal title={t('todos.switch_runner')} onClose={onClose}>
+    {locked ? <Text className="text-sm text-content-secondary">{t('todos.switch_runner_locked_running')}</Text> : <View className="gap-4">
+      <View className="z-30 gap-1"><Text className="text-xs text-content-tertiary">{t('todos.agent_label')}</Text><Select value={actor?.id ?? ''} disabled={saving} options={agents.map(row => ({ value: row.id, label: row.displayName }))} onChange={agentId => clearIneligible(composeAssignment(assignment, slot === 'build' ? agentId : assignment?.build.agentId ?? agentId, slot === 'plan' ? agentId : assignment?.plan?.agentId ?? null))} /></View>
+      {actor && <RunSelection agent={actor} selection={selection} models={models} machines={machines} disabled={saving} onChange={patch => { if (assignment) clearIneligible(withSlotConfig(assignment, slot, patch)); }} />}
+      <View><Text className="mb-1 text-xs text-content-tertiary">{t('todos.machine_label')}</Text><MachinePickList machines={eligible} selectedMachineId={machineId} onSelect={setMachineId} /></View>
+      <Text className="text-[11px] leading-4 text-amber-600">{t('todos.switch_preset_runtime_note')}</Text>
+      <Footer><Button disabled={saving} onPress={onClose}>{t('common.cancel')}</Button><Button variant="primary" disabled={saving || !actor || !changed} onPress={() => void save()}>{t('common.save')}</Button></Footer>
+    </View>}
+  </Modal>;
 }
 
 // Done: a todo whose latest Build holds unmerged changes asks first, with "merge into the default

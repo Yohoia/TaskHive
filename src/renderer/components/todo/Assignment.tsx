@@ -113,8 +113,8 @@ export function AssignmentModal({ visible, onClose, todo, ownerActor, agentActor
   const pickAgent = (agentId: string) => {
     const current = todo.assignment;
     const next: AgentAssignment = slot === 'plan'
-      ? { build: current?.build ?? { agentId }, plan: { ...(current?.plan ?? current?.build), agentId } }
-      : { ...(current ?? {}), build: { ...(current?.build ?? {}), agentId } };
+      ? { build: current?.build ?? { agentId }, plan: current?.plan?.agentId === agentId ? current.plan : { agentId } }
+      : { ...(current ?? {}), build: current?.build?.agentId === agentId ? current.build : { agentId } };
     onPatchTodo({ assignment: next });
     setSlot(null);
   };

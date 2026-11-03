@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // Agent memory end to end (memory.ts): real build and chief turns (forked executor, pi) on a
 // deterministic local endpoint whose scripted replies call save_memory / delete_memory / memories.
 // Checks persistence and team/agent scope, injection into the same agent's later turns (and not
@@ -80,6 +81,7 @@ test('agent memory: tools, scope, injection, notice, routes, counts, caps', { ti
   try {
     const port = await listen(model);
     const base = `http://127.0.0.1:${await listen(api)}`;
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => { const response = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: response.status, data: await response.json() }; };
     const data = async (path, method, body) => { const result = await request(path, method, body); assert.ok(result.status < 300, `${method ?? 'GET'} ${path} ${JSON.stringify(result)}`); return result.data; };
     const refused = async (path, method, body, status, error) => { const result = await request(path, method, body); assert.equal(result.status, status, JSON.stringify(result)); assert.equal(result.data.error, error); };

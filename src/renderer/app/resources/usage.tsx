@@ -1,25 +1,27 @@
 // Usage, after the original's resources/usage (web-beautified entry module 1586): a Token usage tab
 // (ranges, totals, the per-model table) and a Subscription usage tab. The local server reports
-// the real token figures it has (none until the execution loop runs) and has no machines that
-// report subscription windows, so that tab shows the original's empty state.
+// the real token figures and machine-reported CLI subscription windows.
 import { useCallback, useState } from 'react';
 import { Text, View } from 'react-native';
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useFocusEffect } from 'expo-router';
 import { PageShell } from '../../components/PageShell';
 import { Button, EmptyState, LoadingRow, Tabs, useTabParam } from '../../components/ui';
 import { useStore } from '../../lib/store';
 import { fetchUsage, teamsStore, type UsageRange, type UsageResponse } from '../../lib/stores';
+import { RuntimeReport } from '../../components/runtime/RuntimeReport';
+import { useMachines } from '../../lib/machines';
+import { runtimeLabel } from '../../lib/runtimes';
 import { bcp47, useT } from '../../lib/i18n';
 
 type Range = 'week' | 'days30' | 'year';
 const RANGES: Range[] = ['week', 'days30', 'year'];
 const TABS = ['tokens', 'subscription'] as const;
-interface ModelUsage { provider?: string; modelId?: string; inputTokens?: number; outputTokens?: number; costUsd?: number }
+interface ModelUsage { runtime?: string; provider?: string; modelId?: string; inputTokens?: number; outputTokens?: number; costUsd?: number }
 
 export default function UsagePage() {
   const { t, locale } = useT();
-  const router = useRouter();
   const { teamId } = useStore(teamsStore);
+  const { machines, reload } = useMachines(teamId);
   const [tab, setTab] = useTabParam(TABS);
   const [usage, setUsage] = useState<UsageResponse | null>(null);
   const [range, setRange] = useState<Range>('week');
@@ -75,7 +77,7 @@ export default function UsagePage() {
                     <View className="overflow-hidden rounded-xl border border-line">
                       {(current!.byModel as ModelUsage[]).map((row, index) => (
                         <View key={`${row.provider}/${row.modelId}`} className={`flex flex-row items-center gap-3 px-4 py-2 ${index > 0 ? 'border-t border-line' : ''}`}>
-                          <Text className="flex-1 font-mono text-xs text-content-secondary" numberOfLines={1}>{row.modelId ?? '—'}</Text>
+                          <Text className="flex-1 font-mono text-xs text-content-secondary" numberOfLines={1}>{runtimeLabel(t, row.runtime ?? 'pi')} · {row.modelId ?? '—'}</Text>
                           <Text className="text-xs text-content-tertiary">{fmt((row.inputTokens ?? 0) + (row.outputTokens ?? 0))} {t('runtime_usage.tokens_unit')}</Text>
                           <Text className="w-16 text-right text-xs text-content-tertiary">${(row.costUsd ?? 0).toFixed(2)}</Text>
                         </View>
@@ -89,10 +91,7 @@ export default function UsagePage() {
         ) : (
           <View className="gap-4">
             <Text className="px-1 text-xs leading-5 text-content-dim">{t('runtime_usage.subscription_intro')}</Text>
-            <EmptyState icon="usage" title={t('runtime_usage.empty_title')} body={t('runtime_usage.empty_desc')} />
-            <View className="items-center">
-              <Button onPress={() => router.push('/resources/machines')}>{t('runtime_usage.empty_action')}</Button>
-            </View>
+            {teamId ? <RuntimeReport teamId={teamId} machines={machines} reload={reload} usage /> : null}
           </View>
         )}
       </View>

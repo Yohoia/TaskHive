@@ -15,6 +15,8 @@ import { fetchModels, loadMembers, membersStore, selectThread, sessionStore, sub
 import { agentActors, getChief, getMachines, isTeamAdmin, updateAgent, updateChief, type ChiefData, type ChiefWake, type ChiefWatch, type MachineRow } from '../../lib/chief';
 import { nextRunLabel } from '../../lib/schedules';
 import { thinkingLevelsFor } from '../../lib/thinking';
+import { allRuntimeModels, externalRuntimeOf, type RuntimeId } from '../../lib/runtimes';
+import { useRuntimeSwitch } from '../../components/runtime/RuntimePicker';
 import { localizeApiError } from '../../lib/apiErrors';
 import { bcp47, useT } from '../../lib/i18n';
 import type { TodoPhase } from '../../../../packages/types/src/todo';
@@ -133,16 +135,19 @@ export default function ChiefSettingsPage() {
   const chiefAgent = data?.chief.agent ?? null;
   const agents = agentActors(members);
   const isAdmin = isTeamAdmin(members, session?.esUserId);
-  const levels = thinkingLevelsFor(models, actor);
+  const catalogs = allRuntimeModels(models, machines);
+  const levels = thinkingLevelsFor(catalogs, actor);
+  const runtimeSwitch = useRuntimeSwitch(models, machines);
 
-  // A new model resets the thinking level to the model default, on the agent and on the chief.
-  const changeModel = async (provider: string, modelId: string) => {
+  // The original's agent patch (module 1392 `Be`): the agent's run configuration changes, and a
+  // cleared thinking level is cleared on the chief's selection too.
+  const patchAgent = async (patch: { runtime?: RuntimeId; provider: string; modelId: string; thinkingLevel?: null }) => {
     if (!teamId || !actor || !chiefAgent) return;
     setBusy(true);
     setError(null);
     try {
-      await updateAgent(teamId, actor.id, { provider, modelId, thinkingLevel: null });
-      await updateChief(teamId, { agent: { agentId: chiefAgent.agentId, thinkingLevel: null } });
+      await updateAgent(teamId, actor.id, patch);
+      if (patch.thinkingLevel === null) await updateChief(teamId, { agent: { agentId: chiefAgent.agentId, thinkingLevel: null } });
       await reload();
       void loadMembers(teamId);
     } catch (cause) {
@@ -150,6 +155,19 @@ export default function ChiefSettingsPage() {
     } finally {
       setBusy(false);
     }
+  };
+  // A new model on the same runtime: an external runtime keeps the thinking level when the new
+  // model offers it; otherwise the level resets to the model default.
+  const changeModel = (provider: string, modelId: string) => {
+    const level = actor?.thinkingLevel;
+    const keep = !!externalRuntimeOf(actor) && !!level && (thinkingLevelsFor(catalogs, { provider, modelId }) ?? []).includes(level);
+    void patchAgent({ provider, modelId, ...(keep ? {} : { thinkingLevel: null }) });
+  };
+  // Another runtime: its first model, behind the handoff confirmation (useRuntimeSwitch).
+  const changeRuntime = async (runtime: RuntimeId) => {
+    if (!actor || runtime === (actor.runtime ?? 'pi')) return;
+    const target = await runtimeSwitch.request(runtime);
+    if (target) await patchAgent(target);
   };
 
   const followups = data ? groupFollowups(data.watches ?? [], data.wakes ?? []) : [];
@@ -171,7 +189,8 @@ export default function ChiefSettingsPage() {
           machines={machines}
           machineId={current.chief.machineId ?? null}
           onOpenPicker={() => setPickerOpen(true)}
-          onModelChange={(provider, modelId) => void changeModel(provider, modelId)}
+          onRuntimeChange={runtime => void changeRuntime(runtime)}
+          onModelChange={changeModel}
           onThinkingChange={level => {
             if (chiefAgent && (level || null) !== (chiefAgent.thinkingLevel ?? null)) {
               void save({ agent: { agentId: chiefAgent.agentId, thinkingLevel: level || null } });
@@ -321,6 +340,8 @@ export default function ChiefSettingsPage() {
           }}
         />
       ) : null}
+
+      {runtimeSwitch.dialog}
 
       {changeTo ? (
         <ConfirmDialog

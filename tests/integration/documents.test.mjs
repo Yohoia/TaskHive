@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // Confirm/input cards and checkpoint rewind. Real pi sessions, Git, store and API; only the model
 // replies are scripted (task-model.mjs).
 import test from 'node:test';
@@ -27,6 +28,7 @@ test('documents: confirm and input cards (single use, secrets stay out of histor
   const streamAbort = new AbortController(); let teamStream = '';
   try {
     const modelPort = await listen(model); const base = `http://127.0.0.1:${await listen(api)}`;
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => { const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: res.status, data: await res.json() }; };
     const data = async (...args) => { const r = await request(...args); assert.ok(r.status < 300, `${args[0]} ${JSON.stringify(r)}`); return r.data; };
     const refused = async (path, body, code, error) => { const r = await request(path, 'POST', body); assert.equal(r.status, code, JSON.stringify(r)); if (error) assert.equal(r.data.error, error); return r.data; };
@@ -154,7 +156,7 @@ test('documents: confirm and input cards (single use, secrets stay out of histor
     await chiefSay('Cancelled — secret OTHER_KEY was not changed.');
     // Restart keeps an unanswered card and its reference.
     const open = await card('set_secret', { name: 'LATER_KEY' });
-    await closeStreams(); closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); await recoverWorkspaceDiffs();
     assert.equal((await data(`/api/documents/${open.doc.id}`)).answeredAt, undefined);
     await data(`/api/documents/${open.doc.id}/input`, 'POST', { decision: 'submit', value: secret });
     assert.ok(teamStream.includes("STRIPE_KEY") && teamStream.includes(setCard.doc.id), "the team stream was captured");
@@ -200,7 +202,7 @@ test('documents: confirm and input cards (single use, secrets stay out of histor
     // Startup lands an interrupted session rewind; another topic remains intact.
     const otherTopicMessages = (await data(`/api/conversations/${thread.id}/messages`)).messages.map(m => m.id);
     store.put('threads', { ...store.get('threads', rewindTopic.id), pendingRestore: { leaf: null, at: 1 } });
-    await closeStreams(); closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); await recoverWorkspaceDiffs();
     assert.equal(store.get('threads', rewindTopic.id).pendingRestore, null);
     assert.deepEqual((await data(`/api/conversations/${thread.id}/messages`)).messages.map(m => m.id), otherTopicMessages);
     // A missing session leaf blocks new model turns, instead of silently continuing discarded
@@ -210,7 +212,7 @@ test('documents: confirm and input cards (single use, secrets stay out of histor
     assert.ok(!(await chiefMessages()).messages.some(m => m.content === 'Must not start with discarded context'));
     assert.equal(store.get('threads', rewindTopic.id).restoreError, 'restore_session_missing');
     store.put('threads', { ...store.get('threads', rewindTopic.id), pendingRestore: { leaf: null, at: 3 } });
-    await closeStreams(); closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); await recoverWorkspaceDiffs();
     assert.equal(store.get('threads', rewindTopic.id).pendingRestore, null);
     // First turn can be rewound to empty; a fresh request sees no discarded context.
     await data(rewindPath, 'POST', { toMessageId: `${rewindTopic.id}:baseline` });
@@ -290,7 +292,7 @@ test('documents: confirm and input cards (single use, secrets stay out of histor
     build = await data(`/api/builds/${a.id}`); const epoch = build.historyEpoch; const tail = (await messages(a)).map(m => m.id);
     writeFileSync(join(build.worktreePath, 'stray.txt'), 'left by a crash\n');
     store.put('builds', { ...store.get('builds', a.id), pendingRestore: { commitSha: build.headSha, sessions: {}, at: 1 } });
-    await closeStreams(); closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); await recoverWorkspaceDiffs();
     assert.equal(existsSync(join(build.worktreePath, 'stray.txt')), false); assert.equal(store.get('builds', a.id).pendingRestore, null);
     assert.equal((await data(`/api/builds/${a.id}`)).historyEpoch, epoch); assert.deepEqual((await messages(a)).map(m => m.id), tail);
     // A restore step that keeps failing blocks turns twice, then is given up with restore_failed.

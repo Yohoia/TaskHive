@@ -1,3 +1,6 @@
+import { executionSetupMissing } from './setup';
+import { agentWithPreset } from '../../packages/core/src/runConfig';
+import { runtimesReady } from './runtimes';
 import { enqueueJob, queuedForBuild, queueSettings, startQueue, pumpQueue, kickQueue, queueNow, cancelQueued, transientModelError, RETRY_DELAYS_MS, type QueueJob } from './taskQueue';
 import { QUESTION_PROMPT, questionToolset, questionIds, prepareQuestionAnswer, commitQuestionAnswer, recoverQuestionRefs, type PreparedAnswer } from './questions';
 import { withQuestionRefs } from '../../packages/types/src/question';
@@ -57,7 +60,8 @@ function agentFor(todo: Row, phase: 'plan' | 'build'): Row {
   if (!selection?.agentId) throw new RunError(409, 'todo_agent_missing');
   const agent = get('agents', selection.agentId);
   if (agent.teamId !== todo.teamId) throw new RunError(404, 'agent_not_found');
-  return { ...agent, thinkingLevel: selection.thinkingLevel ?? agent.thinkingLevel };
+  const configured = agentWithPreset({ ...agent, runtime: agent.runtime, provider: agent.provider, modelId: agent.modelId, thinkingLevel: agent.thinkingLevel, runPresets: agent.runPresets }, selection.presetId);
+  return { ...configured, thinkingLevel: selection.thinkingLevel ?? configured.thinkingLevel };
 }
 export function buildsOf(todoId: string): Row[] {
   return store().list<Row>('builds').filter(row => row.todoId === todoId).sort((a, b) => b.createdAt - a.createdAt);
@@ -116,6 +120,8 @@ const taskText = (todo: Row) => `Task: ${todo.title}\n\n${todo.spec ?? ''}`.trim
 export async function startBuilds(project: Row, body: Body, publish: Publish, by?: ActingAgent, options: StartOptions = {}): Promise<{ buildIds: string[] }> {
   const ids = body.todoIds;
   if (!Array.isArray(ids) || !ids.length || ids.length > 50 || ids.some(id => typeof id !== 'string')) throw new RunError(400, 'invalid_todoIds');
+  await runtimesReady(project.teamId);
+  if (executionSetupMissing(project.teamId)) throw new RunError(409, 'setup_required');
   // Checklist generation remains unavailable; machine selection uses the real local registry.
   if (body.withChecklist === true) throw new RunError(501, 'checklist_not_connected');
   // A takeover frees the superseded build's slot, so it does not count against capacity.
@@ -232,7 +238,7 @@ function launch(buildId: string, kind: ProducingStepKind, prompt: string, anchor
   const model = modelConfigFor(todo.teamId, agent);
   const runId = `run-${crypto.randomUUID()}`;
   const now = Date.now();
-  const metadata = { agentId: agent.id, ...model.agent };
+  const metadata = { agentId: agent.id, runtime: model.runtime, ...model.agent };
   const userMessageId = 'userText' in anchor ? anchor.userMessageId : undefined;
   // BuildRun (index.ts:4010) plus local startSha (discard target) and prompt (retry input).
   const turn = { id: runId, machineId, buildId, ...(userMessageId ? { userMessageId } : {}), runType: 'producing', agentId: agent.id, agent: metadata, status: 'running',
@@ -300,7 +306,7 @@ function startReview(build: Row, todo: Row, body: Body, publish: Publish, by?: A
   const cwd = join(store().dataDir, 'worktrees', `review-${runId}`);
   const contextPath = join(store().dataDir, 'pi', `review-${runId}.md`);
   const note = body.note?.trim() ?? '';
-  const agent = { agentId: reviewer.id, ...model.agent };
+  const agent = { agentId: reviewer.id, runtime: model.runtime, ...model.agent };
   const review = { id: runId, buildId: build.id, runType: 'producing', phase: kind, status: 'running', agentId: reviewer.id, agent,
     createdAt: now, startedAt: now, reviewDocId: doc.id, reviewHeadSha: head, reviewWorkspacePath: cwd, reviewContextPath: contextPath,
     machineId, reviewRequest: { agentId: reviewer.id, ...(body.machineId ? { machineId: body.machineId } : {}), ...(note ? { note } : {}), ...(body.thinkingLevel !== undefined ? { thinkingLevel: body.thinkingLevel } : {}) } };
@@ -342,7 +348,7 @@ function startReview(build: Row, todo: Row, body: Body, publish: Publish, by?: A
   return { ok: true, runId };
 }
 
-function finishReview(buildId: string, run: ActiveRun, kind: ReviewStepKind, agent: { agentId: string; provider: string; modelId: string }, result: ExecutorDone, publish: Publish): void {
+function finishReview(buildId: string, run: ActiveRun, kind: ReviewStepKind, agent: { agentId: string; provider: string; modelId: string; runtime?: ExecutorStep['runtime'] }, result: ExecutorDone, publish: Publish): void {
   const current = store().get<Row>('builds', buildId);
   if (!current) { emit(buildId, { type: 'failed', messageId: run.id, error: 'build_deleted' }); return; }
   const turn = current.runs.find((row: Row) => row.id === run.id);
@@ -356,7 +362,7 @@ function finishReview(buildId: string, run: ActiveRun, kind: ReviewStepKind, age
   const updated = store().transaction(() => {
     store().put('messages', { id: run.id, buildId, conversationId: buildId, role: 'assistant', phase: kind, agent, content: result.text || error || '', createdAt: run.createdAt, durationMs: result.durationMs,
       ...(error ? { isError: true } : {}), ...(cancelled ? { stopReason: 'cancelled', cancelledBy: run.cancelledBy } : {}) });
-    if (result.usage) recordUsage(current.teamId, agent, result.usage);
+    if (result.usage) recordUsage(current.teamId, agent, result.usage, agent.runtime);
     const build = put('builds', current, { errorMessage: error ?? null, runs: current.runs.map((row: Row) => row.id === run.id ? { ...row, status, completedAt: Date.now(), durationMs: result.durationMs, usage: result.usage,
       ...(error ? { errorMessage: error } : {}), ...(cancelled ? { stopReason: 'cancelled', cancelledBy: run.cancelledBy } : {}) } : row) });
     return { build, todo: currentRound ? saveTodo(todo!, { phase: restPhaseOf(kind) }) : undefined };
@@ -378,7 +384,7 @@ function finishReview(buildId: string, run: ActiveRun, kind: ReviewStepKind, age
   }
 }
 
-async function finish(buildId: string, run: ActiveRun, kind: ProducingStepKind, agent: { agentId: string; provider: string; modelId: string }, result: ExecutorDone, publish: Publish): Promise<void> {
+async function finish(buildId: string, run: ActiveRun, kind: ProducingStepKind, agent: { agentId: string; provider: string; modelId: string; runtime?: ExecutorStep['runtime'] }, result: ExecutorDone, publish: Publish): Promise<void> {
   const before = store().get<Row>('builds', buildId);
   if (!before) { emit(buildId, { type: 'failed', messageId: run.id, error: 'build_deleted' }); return; }
   const cancelled = !!result.cancelled;
@@ -426,13 +432,14 @@ async function finish(buildId: string, run: ActiveRun, kind: ProducingStepKind, 
     const content = track === 'plan' && !cancelled ? planMessageContent(reply, plan ? planDocId : undefined) : reply;
     store().put('messages', { id: run.id, conversationId: buildId, buildId, role: 'assistant', content: withQuestionRefs(content || error || '', questionIds(run.id)), phase: kind, agent, createdAt: run.createdAt, durationMs: result.durationMs,
       ...(error ? { isError: true } : {}), ...(stopReason ? { stopReason } : {}), ...(stopReason === 'error' && result.stopError ? { stopError: result.stopError } : {}), ...(cancelled && run.cancelledBy ? { cancelledBy: run.cancelledBy } : {}) });
-    if (result.usage) recordUsage(current.teamId, agent, result.usage);
+    if (result.usage) recordUsage(current.teamId, agent, result.usage, agent.runtime);
     const build = put('builds', current, {
       planDocId, changesDocId, errorMessage: error ?? null,
       ...(checkpoint?.sha ? { headSha: checkpoint.sha, diffHash: identity?.diffHash ?? null } : {}),
       ...(track === 'implement' ? { checkpointError: checkpoint?.error ?? null } : {}),
       runs: current.runs.map((row: Row) => row.id === run.id ? { ...row, status, completedAt: Date.now(), durationMs: result.durationMs, ...(result.usage ? { usage: result.usage } : {}),
         ...(error ? { errorMessage: error } : {}), ...(stopReason ? { stopReason } : {}), ...(checkpoint?.sha ? { commitSha: checkpoint.sha } : {}), ...(checkpoint?.error ? { checkpointError: checkpoint.error } : {}), ...(result.sessionLeafEntryId !== undefined ? { sessionLeafEntryId: result.sessionLeafEntryId } : {}),
+        sessionId: run.sessionId, runtime: run.runtime,
         ...(cancelled && run.cancelledBy ? { cancelledBy: run.cancelledBy } : {}) } : row),
     });
     const todo = store().get<Row>('todos', current.todoId);
@@ -584,7 +591,7 @@ function launchMergeResolution(build: Row, todo: Row, doc: Row, targetSha: strin
   const machineId = selectMachine(todo.teamId, build.pinnedMachineId, build.id);
   const agent = agentFor(todo, 'build'); const model = modelConfigFor(todo.teamId, agent);
   const runId = `run-${crypto.randomUUID()}`; const now = Date.now();
-  const metadata = { agentId: agent.id, ...model.agent };
+  const metadata = { agentId: agent.id, runtime: model.runtime, ...model.agent };
   const freshPath = join(store().dataDir, 'worktrees', `merge-${runId}`);
   let path = previous?.mergeStartSha === doc.headSha && previous?.mergeTargetSha === targetSha && !previous.cancelledBy?.discarded ? previous.mergeWorkspacePath : freshPath;
   if (!path) path = freshPath;
@@ -626,7 +633,7 @@ function launchMergeResolution(build: Row, todo: Row, doc: Row, targetSha: strin
   return runId;
 }
 
-async function finishMergeResolution(buildId: string, run: ActiveRun, agent: { agentId: string; provider: string; modelId: string }, result: ExecutorDone, publish: Publish): Promise<void> {
+async function finishMergeResolution(buildId: string, run: ActiveRun, agent: { agentId: string; provider: string; modelId: string; runtime?: ExecutorStep['runtime'] }, result: ExecutorDone, publish: Publish): Promise<void> {
   let build = store().get<Row>('builds', buildId);
   if (!build) { emit(buildId, { type: 'failed', messageId: run.id, error: 'build_deleted' }); return; }
   const turn = build.runs.find((row: Row) => row.id === run.id);
@@ -656,7 +663,7 @@ async function finishMergeResolution(buildId: string, run: ActiveRun, agent: { a
     store().put('messages', { id: run.id, buildId, conversationId: buildId, role: 'assistant', phase: 'merge', agent,
       content: text || error || '', createdAt: run.createdAt, durationMs: result.durationMs, ...(error ? { isError: true, stopError: error } : {}),
       ...(resolved ? { mergeStatus: 'resolved' } : {}), ...(cancelled ? { stopReason: 'cancelled', cancelledBy: run.cancelledBy } : {}) });
-    if (result.usage) recordUsage(current.teamId, agent, result.usage);
+    if (result.usage) recordUsage(current.teamId, agent, result.usage, agent.runtime);
     const next = put('builds', current, { errorMessage: error ?? null,
       runs: current.runs.map((row: Row) => row.id === run.id ? { ...row, status: cancelled ? 'cancelled' : error ? 'failed' : 'succeeded', completedAt: Date.now(), durationMs: result.durationMs, usage: result.usage,
         ...(error ? { errorMessage: error } : {}), ...(cancelled ? { stopReason: 'cancelled', cancelledBy: run.cancelledBy } : {}) } : row) });

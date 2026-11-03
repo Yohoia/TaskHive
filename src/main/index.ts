@@ -9,6 +9,7 @@ import { installSkillImportIpc } from './ipc/skillImport'
 import { installProviderDiscoveryIpc } from './ipc/providerDiscovery'
 import { installLocalServices } from './services/localServices'
 import { installDownloads } from './services/downloads'
+import { initializeRuntimeEnvironment } from '../runtime/shellEnv'
 
 app.setName('TaskHive')
 app.setPath('userData', process.env.TASKHIVE_USER_DATA ?? join(app.getPath('appData'), 'TaskHive'))
@@ -30,6 +31,7 @@ else {
     void localServer.close().catch(console.error).finally(() => { shutdownFinished = true; app.quit() })
   })
   void app.whenReady().then(async () => {
+    await initializeRuntimeEnvironment()
     // Dynamic file URL preserves the server's ESM boundary inside the bundled CJS Electron main.
     const { startLocalServer } = await import(pathToFileURL(join(__dirname, '../server/index.js')).href)
     const startedServer: { url: string; close(): Promise<void> } = await startLocalServer({

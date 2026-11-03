@@ -1,3 +1,6 @@
+import { executionSetupMissing, teamModels } from './setup';
+import { MAX_AGENT_RUN_PRESETS } from '../../packages/core/src/runConfig';
+import { refreshRuntimes, closeRuntimeDiscovery, validateRuntimeAgent, runtimesReady, RuntimeError } from './runtimes';
 import { pumpQueue, queueView, pendingJobs, queueSettings, saveQueueSettings, stopQueue } from './taskQueue';
 import { startFollowups, stopFollowups, sweepFollowups, watchTodo, unwatchTodo, watchViews, notificationView, markNotificationsRead, notifyChiefReply, cleanupFollowups, seedFollowupCursor } from './followups';
 import { enqueueSteer, retractSteer } from './runs';
@@ -128,6 +131,7 @@ export { sweepAttachments };
 // Startup steps of a staged restore (index.ts runs them around initializeStore; tests call them).
 export { applyPendingRestore, finishRestore };
 export async function closeStreams(): Promise<void> {
+  await closeRuntimeDiscovery();
   await stopFollowups();
   await stopScheduler();
   await stopQueue();
@@ -154,7 +158,7 @@ function supportedThinkingLevels(model: Body): string[] {
   });
 }
 function models(teamId: string): Row[] {
-  return rows('providers').filter(doc => doc.teamId === teamId).flatMap(provider => (provider.models ?? []).map((model: Body) => ({ ...model, provider: provider.providerId, modelId: model.id ?? model.modelId, label: model.name ?? model.label ?? model.id, runtime: 'pi', supportedThinkingLevels: supportedThinkingLevels(model) })));
+  return teamModels(teamId).map(model => ({ ...model, supportedThinkingLevels: supportedThinkingLevels(model) }));
 }
 const DONE_WINDOW_MS = 7 * 86400000;
 // Threads newest-activity first, the order the original's list keeps (a sent thread moves to the top).
@@ -185,6 +189,7 @@ const answer = body.questionAnswer !== undefined ? prepareQuestionAnswer(teamId,
 if (answer && answer.doc.questionScope !== 'chief') throw new ApiError(409, 'question_unavailable');
 const content = answer ? answer.content : typeof body.content === 'string' ? body.content.trim() : '';
 if (!content) throw new ApiError(400, 'invalid_content');
+if (executionSetupMissing(teamId)) throw new ApiError(409, 'setup_required');
 const chief = chiefData(teamId);
 if (!chief.agentActor) throw new ApiError(409, 'No agent configured for the chief');
 const agent = { ...chief.agentActor, thinkingLevel: chief.chief.agent?.thinkingLevel ?? chief.agentActor.thinkingLevel ?? null };
@@ -199,7 +204,7 @@ const toolset = automatic ? { ...fullToolset, defs: allowed, onTool: ((name: str
 const machineId = selectMachine(teamId, chief.chief.machineId);
 const { runId } = startChiefTurn({ teamId, machineId, thread, content, clientMessageId, agent, charter: chief.chief.charter, compactionModel: chief.chief.compactionModel, toolset, automatic, questionAnswer: answer, onDocument: doc => publish(teamId, 'document', doc), onFinished: next => { publish(teamId, 'chief_thread', next); const last = messagesOf(thread.id).filter(m => m.role === 'assistant').at(-1); if (last) notifyChiefReply(next, last.id, last.content); } });
 const now = Date.now();
-const value = update('threads', thread, { title: thread.title ?? (automatic ? null : autoTitleFrom(content)), ...(!automatic ? { lastUserAt: now } : {}), activeRun: true, machineId });
+const value = update('threads', entity('threads', thread.id), { title: thread.title ?? (automatic ? null : autoTitleFrom(content)), ...(!automatic ? { lastUserAt: now } : {}), activeRun: true, machineId });
 publish(teamId, 'chief_thread', value);
   return { ok: true, runId };
 }
@@ -384,7 +389,16 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         if (method === 'GET') return json(res, notificationView(teamId));
         if (method === 'PATCH') return json(res, markNotificationsRead(teamId, body));
       }
-      if (action === 'models' && method === 'GET') return json(res, { models: models(teamId) });
+      if (action === 'runtimes' && method === 'GET' || action === 'runtimes/refresh' && method === 'POST') return json(res, { runtimes: await refreshRuntimes(teamId, () => { for (const machine of listMachines(teamId)) publish(teamId, 'machine', machine); }, method === 'POST') });
+      if (action === 'runtime-usage/refresh' && method === 'POST') {
+        if (body.runtime !== undefined && !['claude-code', 'codex', 'dsh', 'zcode'].includes(body.runtime)) throw new ApiError(400, 'invalid_runtime');
+        const machines = listMachines(teamId);
+        if (body.machineIds !== undefined && (!Array.isArray(body.machineIds) || body.machineIds.some((id: unknown) => typeof id !== 'string' || !machines.some(m => m.id === id)))) throw new ApiError(400, 'invalid_machine');
+        if (body.machineIds?.length === 0) return json(res, { machines: 0 });
+        await refreshRuntimes(teamId, () => { for (const machine of listMachines(teamId)) publish(teamId, 'machine', machine); }, true);
+        return json(res, { machines: machines.length });
+      }
+      if (action === 'models' && method === 'GET') { const catalog = models(teamId); return json(res, { models: catalog, recommended: catalog[0] ? { provider: catalog[0].provider, modelId: catalog[0].modelId } : null }); }
       if (action === 'plan' && method === 'GET') return json(res, { plan: 'local', local: true, limits: { maxMembers: 100000, maxAgents: 100000, maxMachines: 100000, maxHostedMachines: 0, maxProjects: 100000, maxStorageBytes: Number.MAX_SAFE_INTEGER, maxConcurrentTasksPerMachine: 100, monthlyCreditUsd: 0 }, usage: { members: memberList(teamId).length, agents: rows('agents').filter(row => row.teamId === teamId).length, projects: rows('projects').filter(row => row.teamId === teamId).length, machines: listMachines(teamId).length, storageBytes: 0 } });
       if (action === 'runtime-usage/tokens' && method === 'GET') {
         // TeamTokenUsage (types/index.ts ~295–330) from the per-call rows runs.ts records.
@@ -394,14 +408,14 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         const add = (sum: Body, row: Row) => { for (const key of Object.keys(zero())) sum[key] += row[key] ?? 0; return sum; };
         const range = (days: number) => {
           const inWindow = calls.filter(row => now - row.at < days * 86400000); const byModel = new Map<string, Body>();
-          for (const row of inWindow) { const key = `${row.provider}/${row.modelId}`; byModel.set(key, add(byModel.get(key) ?? { provider: row.provider, modelId: row.modelId, ...zero() }, row)); }
+          for (const row of inWindow) { const runtime = row.runtime ?? 'pi'; const key = `${runtime}/${row.provider}/${row.modelId}`; byModel.set(key, add(byModel.get(key) ?? { runtime, provider: row.provider, modelId: row.modelId, ...zero() }, row)); }
           return { from: now - days * 86400000, to: now, runs: inWindow.length, calls: inWindow.length, total: inWindow.reduce(add, zero()), byModel: [...byModel.values()].sort((a, b) => (b.inputTokens + b.outputTokens) - (a.inputTokens + a.outputTokens)) };
         };
         let dayKey: (at: number) => string;
         try { const format = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }); dayKey = at => format.format(at); } catch { throw new ApiError(400, 'invalid_timezone'); }
         const days = new Map<string, Body>();
         for (const row of calls) { const key = dayKey(row.at); const day = days.get(key) ?? { day: key, tokens: 0, costUsd: 0 }; day.tokens += (row.inputTokens ?? 0) + (row.outputTokens ?? 0); day.costUsd += row.costUsd ?? 0; days.set(key, day); }
-        return json(res, { fetchedAt: now, runtimes: calls.length ? ['pi'] : [], days: [...days.values()], week: range(7), days30: range(30), year: range(365) });
+        return json(res, { fetchedAt: now, runtimes: [...new Set(calls.map(row => row.runtime ?? 'pi'))], days: [...days.values()], week: range(7), days30: range(30), year: range(365) });
       }
       if (action === 'agents/memory-counts' && method === 'GET') return json(res, memoryCounts(teamId));
       if (action === 'chief') {
@@ -439,6 +453,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
           return json(res, { ok: true });
         }
         if (threadMatch[2] === 'steps' && method === 'POST') {
+          await runtimesReady(teamId);
           return json(res, postChiefMessage(teamId, thread, body, me));
         }
         if (threadMatch[2] === 'steps' && method === 'DELETE') return json(res, { ok: cancelConversationRun(thread.id) });
@@ -474,6 +489,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
           if (collection === 'agents') deleteAgent(teamId, doc, emit);
           else if (collection === 'skills' || collection === 'mcp-servers') deleteGrantedResource(teamId, doc, collection, publish);
           else store().delete(collection, doc.id);
+          if (collection === 'providers') emit(teamId, { type: 'provider_delete', providerId: doc.id });
           return json(res, { ok: true });
         }
         if ((method === 'POST' && !doc) || (['PATCH', 'PUT'].includes(method) && doc)) {
@@ -484,6 +500,32 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
             if (!doc || 'displayName' in body) patch.displayName = text(body.displayName, 'displayName');
             if (body.skills) for (const skillId of stringArray(body.skills, 'skills')) owned('skills', skillId, teamId);
             if (body.mcpServers) for (const serverId of stringArray(body.mcpServers, 'mcpServers')) owned('mcp-servers', serverId, teamId);
+            // Only a change to what runs the agent is checked against the runtime readings: editing
+            // a description must not fail because that agent's CLI is signed out right now.
+            if (!doc || ['runtime', 'provider', 'modelId'].some(key => key in patch)) {
+              if (patch.runtime !== undefined && patch.runtime !== 'pi') await runtimesReady(teamId);
+              validateRuntimeAgent(teamId, { id: doc?.id ?? '', runtime: 'pi', ...doc, ...patch });
+            }
+            if ('runPresets' in body) {
+              if (!Array.isArray(body.runPresets) || body.runPresets.length > MAX_AGENT_RUN_PRESETS) throw new ApiError(400, 'invalid_run_presets');
+              const seen = new Set<string>();
+              patch.runPresets = [];
+              for (const raw of body.runPresets) {
+                if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(key => !['id', 'runtime', 'provider', 'modelId', 'thinkingLevel'].includes(key))) throw new ApiError(400, 'invalid_run_presets');
+                const presetId = raw.id === undefined ? id('preset') : text(raw.id, 'run_presets', 100);
+                if (seen.has(presetId)) throw new ApiError(400, 'invalid_run_presets');
+                seen.add(presetId);
+                const preset = { id: presetId, runtime: raw.runtime ?? 'pi', provider: text(raw.provider, 'run_presets', 200), modelId: text(raw.modelId, 'run_presets', 200), thinkingLevel: raw.thinkingLevel ?? null };
+                if (typeof preset.runtime !== 'string' || (preset.thinkingLevel !== null && (typeof preset.thinkingLevel !== 'string' || preset.thinkingLevel.length > 64))) throw new ApiError(400, 'invalid_run_presets');
+                const previous = doc?.runPresets?.find((row: Row) => row.id === presetId);
+                if (!previous || ['runtime', 'provider', 'modelId', 'thinkingLevel'].some(key => (previous[key] ?? (key === 'runtime' ? 'pi' : null)) !== preset[key as keyof typeof preset])) {
+                  await runtimesReady(teamId);
+                  validateRuntimeAgent(teamId, preset);
+                  if (preset.runtime === 'pi' && !teamModels(teamId).some((row: any) => row.provider === preset.provider && row.modelId === preset.modelId)) throw new ApiError(409, 'model_unavailable');
+                }
+                patch.runPresets.push(preset);
+              }
+            }
           } else if (collection === 'providers') {
             // kind and providerId are fixed at creation: agents reference a provider by its id.
             Object.assign(patch, pick(body, doc ? ['label', 'baseUrl', 'api', 'authHeader', 'models'] : ['kind', 'label', 'baseUrl', 'api', 'authHeader', 'models']));
@@ -527,10 +569,14 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
           }
           const value: Row = doc ? update(collection, doc, patch) : store().put(collection, { id: id(collection.slice(0, -1)), teamId, createdAt: Date.now(), updatedAt: Date.now(), v: 1, ...(collection === 'agents' ? { type: 'agent', runtime: 'pi', description: '', skills: [], mcpServers: [], secrets: [], locked: false } : {}), ...(collection === 'skills' ? { files: [] } : {}), ...(collection === 'providers' ? { models: [], kind: 'custom' } : {}), ...patch });
           if (collection === 'agents') {
+            if (doc && patch.runtime !== undefined && patch.runtime !== (doc.runtime ?? 'pi')) {
+              for (const chief of rows('chiefs').filter(c => c.teamId === teamId && c.agent?.agentId === doc.id)) update('chiefs', chief, { agent: { ...chief.agent, thinkingLevel: null } });
+            }
             let member = rows('members').find(row => row.actorId === value.id && row.teamId === teamId);
             if (!member) member = store().put('members', { id: id('member'), actorId: value.id, teamId, memberType: 'agent', role: 'member', joinedAt: Date.now(), v: 1 });
             publish(teamId, 'member', { ...member, actor: publicDoc(value), v: value.v });
           }
+          if (collection === 'providers') publish(teamId, 'provider', value);
           return json(res, publicDoc(value), doc ? 200 : 201);
         }
       }
@@ -564,6 +610,16 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     if (buildMatch) {
       const build = entity('builds', buildMatch[1]); entity('todos', build.todoId);
       if (!buildMatch[2] && method === 'GET') return json(res, { ...build, queue: queueView(build.id) });
+      if (!buildMatch[2] && method === 'PATCH') {
+        const todo = entity('todos', build.todoId);
+        if (todo.latestBuildId !== build.id) throw new ApiError(409, 'run_view_outdated');
+        if (BUSY_TODO_PHASES.includes(todo.phase) || activeRunOf(build.id) || pendingJobs().some(job => job.buildId === build.id)) throw new ApiError(409, 'run_active');
+        if (!('pinnedMachineId' in body) || Object.keys(body).some(key => key !== 'pinnedMachineId')) throw new ApiError(400, 'invalid_machine_registration');
+        if (body.pinnedMachineId !== null && (typeof body.pinnedMachineId !== 'string' || !body.pinnedMachineId)) throw new ApiError(400, 'invalid_machine_registration');
+        if (body.pinnedMachineId !== null) selectMachine(build.teamId, body.pinnedMachineId, build.id, 1, true);
+        const next = update('builds', build, { pinnedMachineId: body.pinnedMachineId }); publish(build.teamId, 'build', next);
+        return json(res, next);
+      }
       if (buildMatch[2] && method === 'POST') await ensurePhysicalRestore(build.id, publish);
       if (buildMatch[2] === 'steps' && method === 'POST') return json(res, postBuildStep(build.id, body, publish));
       if (buildMatch[2] === 'steps' && method === 'DELETE') return json(res, cancelBuildStep(build.id, url.searchParams.get('runId'), url.searchParams.get('discard') === '1', undefined, publish));
@@ -618,12 +674,13 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
           if (thread.todoId) { await ensurePhysicalRestore(thread.id, publish); return json(res, resumeSteer(thread.id, { ...body, content }, publish)); }
           const latest = entity('threads', thread.id);
           if (body.runId != null && messagesOf(thread.id).filter(m => m.role === 'assistant').at(-1)?.id !== body.runId) throw new ApiError(409, 'run_view_outdated');
+          await runtimesReady(latest.teamId);
           return json(res, postChiefMessage(latest.teamId, latest, { content, clientMessageId: body.clientMessageId }, me));
         }
       }
       if (conversation[2] === 'stream' && method === 'GET') return openConversationStream(req, res, thread.id);
       // Build rewinds include Git; Chief rewinds include the transcript and persistent session.
-      if (conversation[2] === 'restore' && method === 'POST') return json(res, thread.todoId ? await restoreBuild(thread.id, body, publish) : restoreChief(thread.id, body, publish));
+      if (conversation[2] === 'restore' && method === 'POST') return json(res, thread.todoId ? await restoreBuild(thread.id, body, publish) : await restoreChief(thread.id, body, publish));
       throw new ApiError(501, 'runtime_not_connected');
     }
     if (path === '/api/whats-new' && method === 'GET') return json(res, { entries: [], hasUnread: false, unreadMajor: false });
@@ -632,7 +689,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     throw new ApiError(501, 'api_not_implemented');
   } catch (error) {
     if (res.headersSent) { res.end(); return; }
-    if (error instanceof ApiError || error instanceof RunError) return json(res, { error: error.message }, error.status);
+    if (error instanceof ApiError || error instanceof RunError || error instanceof RuntimeError) return json(res, { error: error.message }, error.status);
     console.error('[TaskHive API]', error instanceof Error ? error.message : 'Unexpected error');
     json(res, { error: 'internal_error' }, 500);
   }

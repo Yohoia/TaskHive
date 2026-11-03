@@ -55,12 +55,16 @@
 | 5 | 持久任务队列、共享并发控制、暂停/取消与有限安全重试 | ✅ |
 | 5 | Chief 任务关注、只读自动汇报、本地失败通知与未读管理 | ✅ |
 | 5 | Chief 章程注入、独立压缩模型、故障回退与按模型记录摘要用量 | ✅ |
+| 5 | 原版团队设置弹窗、本机自动登记、内嵌 Chief/项目创建与就绪检查（Pi） | ✅ |
+| 5 | 外部 Runtime（Claude Code、Codex、DeepSeek Harness、ZCode）：探测、按机器开关、RuntimePicker 切换与下一轮交接、MCP 平台工具桥 | ✅⁴ |
 | 后续 | 更多输入卡/预览、定时唤醒、任务主动联系 Chief、更多厂商/私有 MCP 联调 | 待做 |
 | 后续 | Intel / Windows / Linux、升级卸载验证 | 待做 |
 
+⁴ 已补齐登录 shell 环境、常见安装目录、认证变化检查、Codex 登录校验、备选运行配置与任务级选择，以及模型服务 Runtime 标签和订阅额度。真实 Claude Code 2.1.316 / Codex 0.166.0 已在开发版和 macOS 包内通过 Chief 续接/回退、规划 → 确认 → worktree 写文件 → 审阅；Pi ↔ Codex 切换及四个驱动的协议/工具桥/停止/回退使用确定性夹具回归。dsh 0.2.1-rc.5、ZCode 0.17.1 已能从桌面应用包探测到，各返回 57 个模型；尚未验证二者的真实模型对话。详见 [Runtime 检查与修复](docs/RUNTIME-CHECK-2026-11-02.md)。
+
 ¹ stdio 与 HTTP MCP 均已专项验证；现有 DeepSeek 配置的 `deepseek-flash` 已在开发服务与 macOS 打包版中实际调用公共 DeepWiki MCP，读取文件、生成计划并停在确认。其他厂商/模型、私有认证与 OAuth 尚未验证。
 
-支持配置多个 Agent：可分别指定规划、执行、独立审核与 Chief 的 Agent，也可同时运行多个 Todo。当前实际执行运行时只有 pi；共享并发与持久队列不等于同一会话内多个 Agent 自治协作。
+支持配置多个 Agent：可分别指定规划、执行、独立审核与 Chief 的 Agent，也可同时运行多个 Todo。可使用内置 Pi 或四个外部 Runtime；共享并发与持久队列不等于同一会话内多个 Agent 自治协作。
 
 ² 确认卡覆盖任务、Agent、密钥、技能、连接、模型服务与主题删除；输入卡支持设置密钥及更新团队。Chief 回退会同时截断对话与模型会话，已执行的资源操作会保留。原版库的精确版本未恢复，本地锁定兼容版本。
 
@@ -78,7 +82,9 @@ npm run dev        # 构建并启动 Electron 桌面应用
 
 跑通第一个任务：
 
-1. 在「模型服务」配置任一 OpenAI 兼容 / Anthropic / Google 的 API Key；
+首次进入未完成设置的团队会打开「团队设置」。桌面版自动登记本机；在弹窗中添加 Pi 模型服务，或使用已安装并登录的外部 CLI；创建并自动绑定 Chief，再创建项目或进入已有项目。外部 CLI 可查看状态、版本、模型并按机器启用/关闭。弹窗可关闭，发送消息或启动任务前会重新检查就绪情况。
+
+1. 在引导或「模型服务」配置任一 OpenAI 兼容 / Anthropic / Google 的 API Key；
 2. 新建项目时选择「导入本地文件夹」，关联一个已有提交、工作区干净且检出分支的本机 Git 根目录；也可先建空项目，再在设置中绑定仓库；
 3. 在团队中创建 Agent 并选择已配置的模型；创建 Todo、分配执行 Agent，在「开始」中选择「先做规划」；
 4. 容量不足时等待排队，计划完成后点击「确认」，在变更面板查看真实 Diff；
@@ -96,23 +102,27 @@ Chief 创建、启动或设定定时规则的任务会自动关注，也可在�
 
 ## 验证
 
-2026-11-02 最新功能回归为 33/33 项测试、两项类型检查及完整构建通过。新增长对话测试真实触发 pi 压缩，验证章程更新、独立模型选择、摘要续接、重启、失败回退和取消。模型回复来自本地确定性端点，本轮未消耗真实厂商额度。此前桌面流程与包内关注恢复、43/43 路径/DOM/API 检查的记录仍有效；路由截图错误不能视为全页视觉验收通过。详情及包内复验见 [验证记录](docs/VALIDATION.md)。
+2026-11-02 桌面 CLI 漏检修复后回归为 50/50 项测试、两项类型检查、完整构建和 43 路由冒烟通过；新增探测/环境回归、预设分阶段执行，以及 dsh/ZCode 的协议、续接、MCP、停止与检查点回退专项；`npm test` 只使用显式指定的 CLI 路径（`TASKHIVE_RUNTIME_DISCOVERY=override`），不会启动开发者本机的 CLI。此前：最新功能回归为 36/36 项测试、两项类型检查及完整构建通过，新增团队设置状态/API 保护与推荐模型测试。真实 Electron 引导验证本机自动登记、关闭后发送保留输入、Chief 默认值与绑定重试、内嵌项目和旧路由跳转。此前长对话测试已真实触发 pi 压缩；模型回复来自本地确定性端点，本轮未消耗真实厂商额度。详情及各轮包内复验见 [验证记录](docs/VALIDATION.md)。
 
 macOS arm64 应用包已更新并通过签名检查；包内服务端/执行器再次通过新增专项，真实应用二进制的 Chief、回退、队列和关注通知重启冒烟通过。设置在下一次新 Chief 轮次生效；更换压缩模型不会立刻发起压缩。
 
 ```bash
 npm run typecheck             # 根工程类型检查
 npm run typecheck:renderer    # renderer 类型检查
-npm test                      # unit + integration（最近完整验收为 33/33）
+npm test                      # unit + integration（最近完整验收为 50/50）
+npm run build && npx electron tests/e2e/smoke-setup.cjs # 隔离数据的桌面引导
 npm run test:routes           # 43 个路由渲染冒烟（Electron）
 npm run test:e2e              # 桌面壳启动冒烟
 npm run test:task             # 完整任务流程 + 渲染库/卡片/回退/关注/通知
+npm run test:create-agent     # 新增 Agent 运行时和模型菜单：布局、鼠标滚动、选择和保存
 node tests/e2e/smoke-packaged.mjs # 先打包，再验证包内执行、队列与关注重启恢复
 npm run test:live             # 可选，读取已配置模型：真实厂商 + 公共 MCP
 npm run test:live:packaged    # 可选，同样联调实际 macOS 应用包
+npm run test:runtime:live     # 可选，真实 Claude/Codex 对话、回退与隔离任务
+npm run test:runtime:live:packaged # 同一流程使用实际 macOS 应用包
 ```
 
-默认集成测试使用真实 pi 子进程、临时 Git 仓库与确定性本地模型端点，不依赖外部服务或调用真实厂商。`test:live` 和 `test:live:packaged` 是单独、主动运行的联网验收，会使用保存的模型密钥并可能产生 API 费用；只在临时数据和仓库中运行，读取 README 并查询公开的 TypeScript Wiki，不修改日常项目。先构建或打包，再运行相应命令。默认读取 macOS TaskHive 数据目录，可用 `TASKHIVE_LIVE_SOURCE_DIR`、`TASKHIVE_LIVE_PROVIDER_ID`、`TASKHIVE_LIVE_MODEL_ID` 指定已有配置；结果只回报工具名、关口及用量，不打印密钥。
+默认集成测试使用真实 pi 子进程、临时 Git 仓库与确定性本地模型端点，不依赖外部服务或调用真实厂商。`test:live`、`test:live:packaged` 和 `test:runtime:live*` 是单独、主动运行的联网验收，会使用保存的模型密钥并可能产生 API 费用；只在临时数据和仓库中运行，读取 README 并查询公开的 TypeScript Wiki，不修改日常项目。先构建或打包，再运行相应命令。默认读取 macOS TaskHive 数据目录，可用 `TASKHIVE_LIVE_SOURCE_DIR`、`TASKHIVE_LIVE_PROVIDER_ID`、`TASKHIVE_LIVE_MODEL_ID` 指定已有配置；结果只回报工具名、关口及用量，不打印密钥。
 
 ## 目录结构
 
@@ -146,3 +156,5 @@ taskhive/
 - **个人学习项目**：不对外分发、不提供服务、不商用；本仓库保持私有。
 - Todos 产品与品牌归 todos.dev 所有，本项目与其无关联、未获授权；复用的原版代码与资源均保留来源标注（见 docs/DESKTOP.md 复用表）。
 - 未附开源许可证，保留所有权利；第三方组件遵循其自身许可。
+
+外部 CLI 验收使用现有 CLI 登录，不需要 Pi 服务商；默认运行 Claude Code 与 Codex，可用 `TASKHIVE_LIVE_RUNTIME=claude-code` 或 `codex` 单独运行，模型分别可用 `TASKHIVE_LIVE_CLAUDE_MODEL` / `TASKHIVE_LIVE_CODEX_MODEL` 指定。临时任务只创建 `result.txt`，停在审阅，不合并；不修改日常项目。

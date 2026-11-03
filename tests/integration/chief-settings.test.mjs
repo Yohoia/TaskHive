@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // Exercise the real server → forked executor → pi compaction path. Only provider replies
 // are scripted; long persisted conversations and usage thresholds trigger pi's own compactor.
 import test from 'node:test';
@@ -46,6 +47,7 @@ test('Chief settings affect live prompts and pi compaction, survive restart, fal
   const streamAbort = new AbortController(); let stream = '';
   try {
     const providerPort = await listen(provider), base = `http://127.0.0.1:${await listen(api)}`;
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => { const response = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: response.status, data: await response.json() }; };
     const data = async (...args) => { const result = await request(...args); assert.ok(result.status < 300, `${args[0]}: ${JSON.stringify(result)}`); return result.data; };
     const chief = '/api/teams/team-local/chief';
@@ -90,7 +92,7 @@ test('Chief settings affect live prompts and pi compaction, survive restart, fal
 
     // New settings take effect in the existing persistent conversation, including after restart.
     await data(chief, 'PATCH', { charter: 'Charter version two: explain decisions.', compactionModel: { provider: 'summaries', modelId: 'summary-b' } });
-    await closeStreams(); closeStore(); store = initializeStore(directory);
+    await closeStreams(); closeStore(); store = initializeStore(directory); await enrollTestMachine(base);
     await say(thread, 'continue');
     const latest = seen.filter(item => !item.summary).at(-1);
     const system = content(latest.body.messages.find(message => message.role === 'system'));

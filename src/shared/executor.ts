@@ -52,6 +52,9 @@ export interface StepMcpServerCredential {
 }
 
 export interface ExecutorStep {
+  runtime?: import('../../packages/core/src/runtime').RuntimeId;
+  sessionId?: string;
+  sessionTrack?: string;
   reportOnly?: boolean;
   durableRetry?: boolean;
   stepId: string;
@@ -97,6 +100,7 @@ export type ExecutorFrame =
   | { type: 'stage'; stage: 'prepare' | 'model' | 'wrapup'; state: 'start' | 'done' };
 
 export interface ExecutorDone {
+  sessionEstablished?: boolean;
   retrySafe?: boolean;
   text: string;
   stopReason?: string;

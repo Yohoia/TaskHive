@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // Real Git conflicts, pi tools, SQLite and API; the model endpoint is deterministic and local.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -21,6 +22,7 @@ test('merge conflicts: human gate, false claims, retry, stop/discard, moving tar
   const api = createServer((req, res) => { void handleApi(req, res); });
   try {
     const modelPort = await listen(model); const base = `http://127.0.0.1:${await listen(api)}`;
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => { const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: res.status, body: await res.json() }; };
     const data = async (path, method, body) => { const r = await request(path, method, body); assert.ok(r.status < 300, `${path}: ${JSON.stringify(r)}`); return r.body; };
     const until = async (fn, label) => { for (let i = 0; i < 400; i++) { const v = await fn(); if (v) return v; await pause(25); } assert.fail(label); };
@@ -99,7 +101,7 @@ test('merge conflicts: human gate, false claims, retry, stop/discard, moving tar
     // An interrupted merge keeps its private files; recovery never checkpoints the producer.
     mode = 'slow'; const interrupted = await fixture(); await interrupted.merge(); await interrupted.partial();
     const inFlight = await interrupted.current(); const scratch = inFlight.runs.at(-1).mergeWorkspacePath;
-    await closeStreams(); closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); await recoverWorkspaceDiffs();
     const recovered = await interrupted.current(); assert.equal((await interrupted.state()).phase, 'failed'); assert.equal(recovered.headSha, interrupted.original.headSha); assert.equal(recovered.changesDocId, interrupted.original.changesDocId); assert.ok(existsSync(scratch)); assert.ok(recovered.runs.at(-1).recoveredAt); await interrupted.unchanged();
     mode = 'resolve'; await data(`/api/builds/${interrupted.id}/steps`, 'POST', { action: 'retry' }); const restored = await verifyCandidate(interrupted); assert.equal(restored.runs.at(-1).mergeWorkspacePath, scratch);
 
@@ -112,14 +114,14 @@ test('merge conflicts: human gate, false claims, retry, stop/discard, moving tar
         runs: restored.runs.map(x => x.id === last.id ? { ...x, status: 'running' } : x) });
       store.put('todos', { ...store.get('todos', interrupted.todo.id), phase: 'building' });
     });
-    await closeStreams(); closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); await recoverWorkspaceDiffs();
     const adopted = await interrupted.current(); assert.equal(adopted.headSha, savedDoc.headSha); assert.equal(adopted.pendingMerge, null); assert.equal((await interrupted.state()).phase, 'review'); assert.equal(adopted.runs.at(-1).status, 'failed'); await interrupted.unchanged();
     assert.equal((await data(`/api/documents/${adopted.changesDocId}`)).baseSha, interrupted.target);
 
     // Preflight crash does not complete or mutate the default branch on startup.
     store.put('builds', { ...adopted, pendingLanding: { docId: adopted.changesDocId, headSha: adopted.headSha } });
     store.put('todos', { ...store.get('todos', interrupted.todo.id), phase: 'building' });
-    await closeStreams(); closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); await recoverWorkspaceDiffs();
     assert.equal((await interrupted.state()).phase, 'review'); assert.equal((await interrupted.current()).pendingLanding, null); await interrupted.unchanged();
     await data(`/api/builds/${interrupted.id}/merge`, 'POST'); assert.equal((await interrupted.state()).phase, 'done');
   } finally {

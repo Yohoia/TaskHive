@@ -1,3 +1,4 @@
+import { ensureSetupReady } from './setup';
 // Todo runs on the original's contracts: the build step endpoints (entry module 1164), starting
 // builds (module 1163 triggerBuild), the live Build cache fed by GET /api/builds/:id and the
 // team stream's `build` events, documents and their versions (module 969 useDocument /
@@ -114,6 +115,7 @@ export const mergeBuild = (buildId: string) => api<{ ok: true; merged: boolean; 
 export type StartMode = 'plan' | 'direct' | 'reuse' | 'reuse-run';
 export const startsWithPlan = (mode: StartMode): boolean => mode !== 'direct';
 export async function triggerBuild(projectId: string, todoId: string, mode: StartMode, options: { assignment?: Todo['assignment']; withChecklist: boolean; machineId?: string | null }): Promise<string | undefined> {
+  await ensureSetupReady('build_start');
   const reuse = mode === 'reuse' || mode === 'reuse-run';
   const { buildIds } = await api<{ buildIds: string[] }>(`/api/projects/${encodeURIComponent(projectId)}/builds`, {
     method: 'POST',

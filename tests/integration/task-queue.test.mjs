@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // Real API, SQLite, pi and Git. Only the model is controlled; the queue clock is injected so
 // durable backoff can be checked without sleeping for its 2/4/8s delays.
 import test from 'node:test';
@@ -39,6 +40,7 @@ test('durable task queue: FIFO capacity, cancel, pause/restart, interrupted prep
   const api = createServer((req, res) => void handleApi(req, res));
   try {
     const base = `http://127.0.0.1:${await listen(api)}`; const modelPort = await listen(model);
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => { const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: res.status, data: await res.json() }; };
     const data = async (...args) => { const r = await request(...args); assert.ok(r.status < 300, `${args[0]}: ${JSON.stringify(r)}`); return r.data; };
     const until = async (fn, label) => { for (let n = 0; n < 700; n++) { const value = await fn(); if (value) return value; await pause(15); } assert.fail(label); };
@@ -74,7 +76,7 @@ test('durable task queue: FIFO capacity, cancel, pause/restart, interrupted prep
     const durable = await make('Durable'); const prepared = await make('Prepared');
     const claimed = store.list('task-queue').find(j => j.buildId === prepared.id); store.put('task-queue', { ...claimed, status: 'claimed' });
     mkdirSync(join(dataDir, 'worktrees'), { recursive: true }); git(['worktree', 'add', '-qb', `taskhive/${prepared.id}`, join(dataDir, 'worktrees', prepared.id)]);
-    await closeStreams(); closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); await recoverWorkspaceDiffs();
     assert.equal(store.get('todos', durable.todoId).phase, 'queued'); assert.equal(store.get('todos', prepared.todoId).phase, 'queued');
     startTaskQueue({ now: () => clock, timers: false });
     assert.equal((await data(durable.path)).queue.position, 1); assert.equal((await data(prepared.path)).queue.position, 2);

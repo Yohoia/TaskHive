@@ -1,4 +1,7 @@
 import { pendingSteers, queuedForRun, holdSteers, wireSteer, type SteerEntry } from './steering';
+import { runtimeOf } from '../../packages/core/src/runtime';
+import { validateRuntimeAgent } from './runtimes';
+import { prepareRuntimeSession, finishRuntimeSession } from './runtimeSessions';
 import { QUESTION_PROMPT, questionToolset, questionIds, commitQuestionAnswer, type PreparedAnswer } from './questions';
 import { withQuestionRefs } from '../../packages/types/src/question';
 import { memoryToolset } from './memory';
@@ -22,6 +25,7 @@ type Row = { id: string; [key: string]: any };
 type Event = Record<string, unknown> & { type: string };
 
 export interface ActiveRun {
+  sessionId?: string; runtime?: string;
   id: string;
   conversationId: string;
   text: string;
@@ -270,7 +274,10 @@ export async function dispatch(step: ExecutorStep, run: ActiveRun, onDoneHandler
   let finish!: () => void; const finished = new Promise<void>(resolve => { finish = resolve; });
   // Every step resolves its own team's attachment markers (attachments.ts).
   if (!step.reportOnly) step.attachments ??= attachmentScope(step.conversationId);
-  state().pending.set(step.stepId, { run, onDone: onDoneHandler, onTool: options.onTool, cleanup: options.cleanup, finished, finish }); runtimeChanged();
+  prepareRuntimeSession(step, run.createdAt); run.sessionId = step.sessionId; run.runtime = step.runtime ?? 'pi';
+  const build = store().get<Row>('builds', step.conversationId);
+  if (build) store().put('builds', { ...build, runs: build.runs.map((r: Row) => r.id === step.stepId ? { ...r, sessionId: step.sessionId, runtime: run.runtime } : r) });
+  state().pending.set(step.stepId, { run, onDone: result => { finishRuntimeSession(step, result); return onDoneHandler(result); }, onTool: options.onTool, cleanup: options.cleanup, finished, finish }); runtimeChanged();
   try {
     if (options.prepare) {
       const preparing = options.prepare();
@@ -364,8 +371,10 @@ export async function retractSteer(conversationId: string, messageId: string): P
 // ── Model configuration ──────────────────────────────────────────────────────────────────────
 // The agent's model and every provider row of its team, keys decrypted for this step only (the
 // original server sends `modelConfigs` with decrypted credentials the same way).
-export function modelConfigFor(teamId: string, agent: Row): { agent: ExecutorStep['agent']; providers: ExecutorProvider[] } {
+export function modelConfigFor(teamId: string, agent: Row): { runtime: ExecutorStep['runtime']; agent: ExecutorStep['agent']; providers: ExecutorProvider[] } {
+  validateRuntimeAgent(teamId, agent); const runtime = runtimeOf({ runtime: agent.runtime });
   if (!agent.provider || !agent.modelId) throw new RunError(409, 'agent_model_missing');
+  if (runtime !== 'pi') return { runtime, agent: { provider: runtime, modelId: agent.modelId, thinkingLevel: agent.thinkingLevel ?? null }, providers: [] };
   const rows = store().list<Row>('providers').filter(row => row.teamId === teamId);
   const row = rows.find(candidate => candidate.providerId === agent.provider);
   if (!row) throw new RunError(409, 'model_unavailable');
@@ -379,7 +388,7 @@ export function modelConfigFor(teamId: string, agent: Row): { agent: ExecutorSte
     models: (candidate.models ?? []).map((model: Row) => ({ ...model, id: model.id ?? model.modelId })),
   }));
   if (!providers.some(provider => provider.providerId === agent.provider)) throw new RunError(409, 'model_unavailable');
-  return { agent: { provider: agent.provider, modelId: agent.modelId, thinkingLevel: agent.thinkingLevel ?? null }, providers };
+  return { runtime, agent: { provider: agent.provider, modelId: agent.modelId, thinkingLevel: agent.thinkingLevel ?? null }, providers };
 }
 
 // ── Agent capabilities ───────────────────────────────────────────────────────────────────────
@@ -504,12 +513,13 @@ export function startChiefTurn({ teamId, thread, content, clientMessageId, agent
       id: runId, conversationId: thread.id, buildId: thread.id, role: 'assistant',
       content: withQuestionRefs(failed && !result.text ? result.error! : result.text, questionIds(runId)),
       phase: 'chief', agent: runAgent, createdAt: run.createdAt, durationMs: result.durationMs,
+      sessionId: run.sessionId, runtime: run.runtime,
       userMessageId, ...(result.sessionLeafEntryId !== undefined ? { sessionLeafEntryId: result.sessionLeafEntryId } : {}),
       ...(failed ? { isError: true } : {}),
       ...(stopReason ? { stopReason } : {}),
       ...(stopReason === 'error' && result.stopError ? { stopError: result.stopError } : {}),
     });
-    if (result.usage) recordUsage(teamId, runAgent, result.usage);
+    if (result.usage) recordUsage(teamId, runAgent, result.usage, run.runtime);
     for (const summary of result.compactionUsage ?? []) {
       const { provider, modelId, ...usage } = summary;
       recordUsage(teamId, { provider, modelId }, usage);
@@ -527,8 +537,8 @@ export function startChiefTurn({ teamId, thread, content, clientMessageId, agent
 }
 
 // Token usage per call, for /runtime-usage/tokens.
-export function recordUsage(teamId: string, agent: { provider: string; modelId: string }, usage: NonNullable<ExecutorDone['usage']>): void {
-  store().put('usage', { id: `usage-${crypto.randomUUID()}`, teamId, provider: agent.provider, modelId: agent.modelId, at: Date.now(), ...usage });
+export function recordUsage(teamId: string, agent: { provider: string; modelId: string }, usage: NonNullable<ExecutorDone['usage']>, runtime: string = 'pi'): void {
+  store().put('usage', { id: `usage-${crypto.randomUUID()}`, teamId, runtime, provider: agent.provider, modelId: agent.modelId, at: Date.now(), ...usage });
 }
 
 export function messagesOf(conversationId: string): Row[] {

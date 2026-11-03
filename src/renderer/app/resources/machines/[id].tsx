@@ -1,6 +1,6 @@
 import { phaseLabel } from '../../../lib/phase';
 import type { TodoPhase } from '../../../../../packages/types/src/todo';
-// Original module 1556's local sections: identity, build consent and live task activity.
+// Original module 1556's local sections: identity, external runtimes, build consent and live task activity.
 import { useEffect, useState } from 'react';
 import { Text, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
@@ -12,6 +12,7 @@ import { teamsStore } from '../../../lib/stores';
 import { startLocalMachine, useMachines, type MachineActivity } from '../../../lib/machines';
 import { localizeApiError } from '../../../lib/apiErrors';
 import { useT } from '../../../lib/i18n';
+import { RuntimeList } from '../../../components/runtime/RuntimeList';
 export default function MachineDetailPage() {
   const { t } = useT(); const { id } = useLocalSearchParams<{ id: string }>(); const router = useRouter(); const { teamId } = useStore(teamsStore);
   const { machines, error, reload } = useMachines(teamId); const machine = machines?.find(row => row.id === id);
@@ -37,6 +38,9 @@ export default function MachineDetailPage() {
         <Text className="mt-3 text-xs leading-6 text-content-tertiary" selectable>{`${machine.platform} · ${machine.arch}\n${machine.hardware.cpuModel ?? '—'} · ${machine.hardware.cpuCores} cores · ${Math.round(machine.hardware.memTotalBytes / 1024 ** 3)} GB\n${machine.cliVersion}\n${machine.deviceId}`}</Text>
         {machine.error ? <Text className="mt-2 text-sm text-danger">{localizeApiError(t, new Error(machine.error))}</Text> : null}
         {!machine.isOnline ? <Button disabled={busy} onPress={() => void act(startLocalMachine)}>{t('local_machine_start')}</Button> : null}
+      </Card>
+      <Card title={t('machine_page.runtimes')}>
+        <RuntimeList teamId={teamId ?? ''} machine={machine} editable onChanged={reload} />
       </Card>
       <Card title={t('local_machine_tasks')}>
         <Checkbox checked={machine.buildEnabled} disabled={busy} onChange={value => void patch({ buildEnabled: value })} label={t('local_machine_accept')} />

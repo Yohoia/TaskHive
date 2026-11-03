@@ -1,3 +1,5 @@
+import { useSetup } from '../setup/SetupProvider';
+import { ensureSetupReady, SetupRequiredError } from '../../lib/setup';
 import { DocumentCard } from '../todo/DocumentCard';
 import { parseDocMarkers, stripDocMarkers } from '../../lib/builds';
 // The Chief conversation, after the original's ChiefConversation (entry module 1457). Header:
@@ -171,6 +173,7 @@ function LiveRow({ turn, agentName, actor }: { turn: LiveTurn; agentName: string
 
 export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactNode; toggleRoom?: boolean; headerless?: boolean }) {
   const { t } = useT();
+  const setup = useSetup();
   const router = useRouter();
   const { width } = useWindowDimensions();
   const readingColumn = width >= 768;
@@ -216,6 +219,7 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
       if (live && threadId) {
         await sendSteer(content, interrupt);
       } else {
+        await ensureSetupReady('chief_send', teamId);
         const target = threadId ?? await ensureThread(teamId);
         await sendTurn(target, content);
         if (!threadId) {
@@ -225,7 +229,7 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
       }
       setDraft(''); files.clear();
     } catch (error) {
-      toast.error(localizeApiError(t, error));
+      if (!(error instanceof SetupRequiredError)) toast.error(localizeApiError(t, error));
     } finally {
       setSending(false);
     }
@@ -260,7 +264,13 @@ export function ChatView({ leading, toggleRoom, headerless }: { leading?: ReactN
         onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: false })}
       >
         <View style={column}>
-          {chief && !chief.chief.agent ? (
+          {!setup.status.loading && !setup.status.isComplete ? (
+            <View className="mb-3 flex-row items-center gap-3 rounded-xl border border-line bg-surface-secondary p-3">
+              <Text className="flex-1 text-xs leading-5 text-content-secondary">{t('setup.chief_hint')}</Text>
+              <Button small onPress={() => setup.open('chief_hint')}>{t('setup.chief_hint_cta')}</Button>
+            </View>
+          ) : chief && !chief.chief.agent ? (
+            // Second tier of the original's header (entry:178644): set up, but no agent bound.
             <View className="mb-3 flex-row items-center gap-3 rounded-xl border border-line bg-surface-secondary p-3">
               <Text className="flex-1 text-xs text-content-secondary">{t('chief.no_agent')}</Text>
               <Button small onPress={() => router.push({ pathname: '/chief/settings', params: { tab: 'agent' } })}>{t('app.settings_title')}</Button>

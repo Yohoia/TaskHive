@@ -17,6 +17,9 @@ import { promisify } from 'node:util';
 import { join, resolve, sep } from 'node:path';
 import { getStore } from './store';
 import { activeRunOf, emit, messagesOf, RunError } from './runs';
+import { isExternalRuntime, type ExternalRuntime } from '../../packages/core/src/runtime';
+import { restoreNative } from '../runtime/nativeSession';
+import { replayAfterRestore } from './runtimeSessions';
 import { changesIdentity } from './workspace';
 import { liveBuild, merging, publishBoth, saveTodo, systemMessage, type Publish } from './taskRuns';
 import { isReviewStep, restPhaseOf, STEP_DEF, trackOf, type ProducingStepKind } from '../../packages/types/src/build';
@@ -99,8 +102,18 @@ export async function restoreBuild(buildId: string, body: Body, publish: Publish
       // A rewind past the turn an answer sent reopens the card (index.ts:2079–2085).
       else if (doc.kind === 'question' && doc.answerRunId && droppedIds.has(doc.answerRunId)) { const { answer: _a, answeredAt: _t, answerRunId: _r, ...rest } = doc; store().put('documents', rest as Row); }
     }
+    // Only the legacy pi session file (pi/sessions/<build>/<track>) is truncated in place. A track
+    // whose session belongs to an external runtime, or a pi session opened by a handoff, cannot be
+    // cut at a pi leaf: as the original's cross-session restore, it keeps the code checkpoint only
+    // and the next turn opens a fresh session from the rewound history (runtimeSessions.ts).
+    const runtimeSessions = { ...(current.runtimeSessions ?? {}) }; const retired: Row[] = [];
+    for (const track of Object.keys(sessions) as (keyof typeof sessions)[]) {
+      const session = runtimeSessions[track];
+      if (!session || session.directory === join(store().dataDir, 'pi', 'sessions', build.id, track)) continue;
+      retired.push(session); delete runtimeSessions[track]; delete sessions[track];
+    }
     const pendingRestore: LocalRestoreCheckpoint = { commitSha: head!, sessions, at: Date.now() };
-    const next = store().put('builds', { ...current, runs: kept, rewoundRuns: [...(current.rewoundRuns ?? []), ...dropped], planDocId: plan?.id ?? null, changesDocId: changes?.id ?? null,
+    const next = store().put('builds', { ...current, ...(retired.length ? { runtimeSessions, pastRuntimeSessions: [...(current.pastRuntimeSessions ?? []), ...retired] } : {}), runs: kept, rewoundRuns: [...(current.rewoundRuns ?? []), ...dropped], planDocId: plan?.id ?? null, changesDocId: changes?.id ?? null,
       headSha: head, baseSha: base, diffHash: identity.diffHash, errorMessage: last?.status === 'failed' ? last.errorMessage ?? null : null, checkpointError: last?.checkpointError ?? null,
       mergeStatus: keptMerge ? 'resolved' : null, pendingRestore, restoreAttempts: 0, historyEpoch: Number(current.historyEpoch ?? 0) + 1, updatedAt: Date.now(), v: Number(current.v ?? 0) + 1 });
     return { build: next, todo: saveTodo(store().get<Row>('todos', todo.id)!, { phase }) };
@@ -179,7 +192,7 @@ function truncateSession(dir: string, leaf: string | null): void {
 // Startup: a rewind interrupted between history truncation and the restore step lands now.
 export async function recoverRestores(): Promise<void> {
   for (const build of store().list<Row>('builds')) if (build.pendingRestore) await ensurePhysicalRestore(build.id);
-  for (const thread of store().list<Row>('threads')) if (thread.pendingRestore) ensureChiefRestore(thread.id);
+  for (const thread of store().list<Row>('threads')) if (thread.pendingRestore) await applyChiefRestore(thread.id);
 }
 export { runAnchorId };
 
@@ -190,7 +203,7 @@ export function chiefRestorePoints(threadId: string): string[] {
   return messagesOf(threadId).filter(m => m.role === 'user' && m.origin !== 'steer' && !m.automatic).map(m => m.id);
 }
 function chiefSessionFile(threadId: string): string | undefined {
-  const dir = join(store().dataDir, 'pi', 'sessions', threadId);
+  const dir = store().get<Row>('threads', threadId)?.runtimeSessions?.chief?.directory ?? join(store().dataDir, 'pi', 'sessions', threadId);
   if (!existsSync(dir)) return undefined;
   return readdirSync(dir).filter(name => name.endsWith('.jsonl')).map(name => join(dir, name)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
 }
@@ -213,8 +226,9 @@ export function ensureChiefRestore(threadId: string, publish: Publish = () => {}
   const thread = store().get<Row>('threads', threadId);
   if (!thread?.pendingRestore) return true;
   if (activeRunOf(threadId)) return false;
+  if (thread.pendingRestore.native) return false;
   try {
-    const file = chiefSessionFile(threadId); const leaf = thread.pendingRestore.leaf as string | null;
+    const file = thread.pendingRestore.replay ? undefined : chiefSessionFile(threadId); const leaf = thread.pendingRestore.leaf as string | null;
     if (!file && leaf) throw new Error('restore_session_missing');
     if (file) {
       const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean);
@@ -232,15 +246,30 @@ export function ensureChiefRestore(threadId: string, publish: Publish = () => {}
     publish(thread.teamId, 'chief_thread', next); return false;
   }
 }
-export function restoreChief(threadId: string, body: Body, publish: Publish): { ok: true; historyEpoch: number; restored: boolean; error?: string } {
+async function applyChiefRestore(threadId: string, publish: Publish = () => {}): Promise<boolean> {
+  const thread = store().get<Row>('threads', threadId); const native = thread?.pendingRestore?.native;
+  if (!native) return ensureChiefRestore(threadId, publish);
+  if (activeRunOf(threadId)) return false;
+  try {
+    if (!isExternalRuntime(native.runtime)) throw new Error('restore_session_missing');
+    await restoreNative(native.directory, native.runtime, native.leaf);
+    const current = store().get<Row>('threads', threadId)!;
+    const next = store().put('threads', { ...current, pendingRestore: null, restoreError: null, v: Number(current.v ?? 0) + 1 }); publish(thread!.teamId, 'chief_thread', next); return true;
+  } catch { const current = store().get<Row>('threads', threadId)!; const next = store().put('threads', { ...current, restoreError: 'restore_session_missing' }); publish(thread!.teamId, 'chief_thread', next); return false; }
+}
+export async function restoreChief(threadId: string, body: Body, publish: Publish): Promise<{ ok: true; historyEpoch: number; restored: boolean; error?: string }> {
   const thread = store().get<Row>('threads', threadId);
   if (!thread) throw new RunError(404, 'thread_not_found');
   if (activeRunOf(threadId) || thread.activeRun) throw new RunError(409, 'run_active');
-  if (!ensureChiefRestore(threadId, publish)) throw new RunError(409, 'restore_pending');
+  if (!await applyChiefRestore(threadId, publish)) throw new RunError(409, 'restore_pending');
   const messages = messagesOf(threadId); const cut = messages.findIndex(m => m.id === body.toMessageId && m.role === 'user' && m.origin !== 'steer' && !m.automatic);
   if (cut < 0 || body.documentId != null) throw new RunError(400, 'invalid_restore_point');
   const kept = messages.slice(0, cut); const dropped = messages.slice(cut); const dropIds = new Set(dropped.map(m => m.id));
-  const leaf = chiefLeafBefore(threadId, messages[cut], kept);
+  const previous = [...kept].reverse().find(m => m.role === 'assistant');
+  const session = thread.runtimeSessions?.chief;
+  const crossSession = !!session && !!previous && (previous.sessionId !== session.id || (previous.runtime ?? 'pi') !== session.runtime);
+  const native = !crossSession && isExternalRuntime(session?.runtime) ? { directory: session.directory, runtime: session.runtime, leaf: previous?.sessionLeafEntryId ?? null } : undefined;
+  const leaf = crossSession || native ? null : chiefLeafBefore(threadId, messages[cut], kept);
   const docs = store().list<Row>('documents').filter(d => d.buildId === threadId);
   const reopened: Row[] = [];
   const next = store().transaction(() => {
@@ -257,12 +286,13 @@ export function restoreChief(threadId: string, body: Body, publish: Publish): { 
     const last = [...kept].reverse().find(m => m.role === 'assistant');
     const lastUser = [...kept].reverse().find(m => m.role === 'user');
     return store().put('threads', { ...thread, historyEpoch: Number(thread.historyEpoch ?? 0) + 1,
-      pendingRestore: { leaf, at: Date.now() }, lastTurnAt: last?.createdAt ?? null, lastUserAt: lastUser?.createdAt ?? null,
+      ...(crossSession ? replayAfterRestore(thread) : {}),
+      pendingRestore: { leaf, at: Date.now(), ...(native ? { native } : {}), ...(crossSession ? { replay: true } : {}) }, lastTurnAt: last?.createdAt ?? null, lastUserAt: lastUser?.createdAt ?? null,
       lastTurnFailed: !!last?.isError, activeRun: false, updatedAt: Date.now(), v: Number(thread.v ?? 0) + 1 });
   });
   publish(thread.teamId, 'chief_thread', next);
   for (const doc of reopened) publish(thread.teamId, 'document', doc);
-  const restored = ensureChiefRestore(threadId, publish);
+  const restored = await applyChiefRestore(threadId, publish);
   emit(threadId, { type: 'history_restored', historyEpoch: next.historyEpoch });
   return { ok: true, historyEpoch: next.historyEpoch, restored, ...(!restored ? { error: 'restore_session_missing' } : {}) };
 }

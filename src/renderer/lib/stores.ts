@@ -345,6 +345,7 @@ export interface AgentActor {
   runtime?: string; provider?: string | null; modelId?: string | null; thinkingLevel?: string | null;
   avatarUrl?: string | null; skills?: string[]; mcpServers?: string[]; secrets?: string[];
   locked?: boolean; createdAt?: number;
+  runPresets?: import('../../../packages/core/src/runConfig').AgentRunPreset[];
 }
 export const agentsStore = createStore<AgentActor[]>([]);
 export async function loadAgents(teamId: string): Promise<void> {

@@ -6,6 +6,7 @@ import { ApiError } from './api';
 import type { TKey, Translate, TParams } from './i18n';
 
 const CODES: Record<string, TKey> = {
+  invalid_run_presets: 'invalid_run_presets',
   invalid_charter: 'invalid_charter',
   invalid_compaction_model: 'invalid_compaction_model',
   invalid_question: 'invalid_question',
@@ -91,6 +92,12 @@ const CODES: Record<string, TKey> = {
   executor_exited: 'executor_unavailable',
   // Local-only codes: the honest "not connected yet" answers of the local server.
   runtime_not_connected: 'runtime_not_connected',
+  runtime_not_installed: 'runtime_error_not_installed',
+  runtime_disabled: 'runtime_error_disabled',
+  runtime_signed_out: 'runtime_error_signed_out',
+  runtime_unavailable: 'runtime_error_unavailable',
+  runtime_model_unavailable: 'runtime_error_model',
+  runtime_not_supported: 'runtime_error_not_supported',
   machine_runtime_not_connected: 'runtime_not_connected',
   provider_verification_not_implemented: 'provider_verification_unavailable',
   git_import_not_implemented: 'local_only_note',

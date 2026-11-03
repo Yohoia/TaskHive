@@ -3,6 +3,7 @@
 import { type ReactNode, useState } from 'react';
 import { ActivityIndicator, Modal as RNModal, Pressable, Text, TextInput, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
+import { Dropdown } from './Dropdown';
 import { Icon } from './icons';
 import { useT } from '../lib/i18n';
 
@@ -115,13 +116,15 @@ export function EmptyState({ icon, title, body }: { icon?: Parameters<typeof Ico
   );
 }
 
-export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+export function Modal({ title, onClose, children, wide, onBack, desktopWidth }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; onBack?: () => void; desktopWidth?: number }) {
+  const { t } = useT();
   return (
     <RNModal visible transparent animationType="fade" onRequestClose={onClose}>
       <View className="flex h-full w-full items-center justify-center bg-scrim p-6">
-        <View className={`max-h-full rounded-xl border border-line bg-surface-elevated shadow-2xl ${wide ? 'w-full max-w-2xl' : 'w-full max-w-md'}`}>
-          <View className="flex flex-row items-center justify-between border-b border-line px-4 py-3">
-            <Text className="text-sm font-semibold text-content">{title}</Text>
+        <View style={desktopWidth ? { maxWidth: desktopWidth } : undefined} className={`max-h-full rounded-xl border border-line bg-surface-elevated shadow-2xl ${wide ? 'w-full max-w-2xl' : 'w-full max-w-md'}`}>
+          <View className="flex flex-row items-center gap-2 border-b border-line px-4 py-3">
+            {onBack ? <Pressable accessibilityRole="button" accessibilityLabel={t('board_guide.back')} onPress={onBack} className="rounded p-1 hover:bg-surface-hover"><Text className="text-content">←</Text></Pressable> : null}
+            <Text className="flex-1 text-sm font-semibold text-content">{title}</Text>
             <Pressable accessibilityRole="button" accessibilityLabel="close" onPress={onClose} className="rounded p-1 hover:bg-surface-hover">
               <Icon name="x" size={14} />
             </Pressable>
@@ -210,6 +213,7 @@ export function Checkbox({ checked, onChange, label, disabled }: {
     <Pressable
       accessibilityRole="checkbox"
       accessibilityState={{ checked, disabled }}
+      aria-checked={checked}
       disabled={disabled}
       onPress={() => onChange(!checked)}
       className={`flex flex-row items-center gap-2 py-1 ${disabled ? 'opacity-50' : ''}`}
@@ -237,42 +241,36 @@ export function Switch({ value, onChange, disabled, label }: { value: boolean; o
   );
 }
 
-// A dropdown picker (RNW has no native select): the trigger shows the current label, the list
-// opens in place below it.
+// A dropdown picker for options with a secondary hint.
 export function Select<T extends string>({ value, options, onChange, placeholder, disabled }: {
   value: T | ''; options: { value: T | ''; label: string; hint?: string }[]; onChange: (value: T | '') => void;
   placeholder?: string; disabled?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
   const current = options.find(option => option.value === value);
-  // Every RNW View is its own zIndex-0 layer, so an open list would sit under the next sibling;
-  // lifting the whole picker while open keeps the list on top.
   return (
-    <View className="relative mb-3" style={open ? { zIndex: 1000 } : undefined}>
-      <Pressable
+    <View className="mb-3">
+      <Dropdown disabled={disabled} trigger={trigger => <Pressable
+        {...trigger}
         accessibilityRole="button"
         disabled={disabled}
-        onPress={() => setOpen(prev => !prev)}
         className={`flex flex-row items-center justify-between rounded-md border border-line bg-surface-inset px-3 py-2 ${disabled ? 'opacity-50' : 'hover:border-line-strong'}`}
       >
         <Text className={`text-sm ${current ? 'text-content' : 'text-content-dim'}`} numberOfLines={1}>{current?.label ?? placeholder ?? ''}</Text>
         <Icon name="chevronDown" size={14} />
-      </Pressable>
-      {open ? (
-        <View className="absolute left-0 right-0 top-full z-50 mt-1 max-h-64 overflow-scroll rounded-md border border-line bg-surface-elevated py-1 shadow-lg">
-          {options.map(option => (
-            <Pressable
-              key={option.value || '__empty'}
-              accessibilityRole="menuitem"
-              onPress={() => { setOpen(false); onChange(option.value); }}
-              className={`px-3 py-1.5 hover:bg-surface-hover ${option.value === value ? 'bg-surface-secondary' : ''}`}
-            >
-              <Text className="text-sm text-content">{option.label}</Text>
-              {option.hint ? <Text className="text-xs text-content-tertiary">{option.hint}</Text> : null}
-            </Pressable>
-          ))}
-        </View>
-      ) : null}
+      </Pressable>}>
+        {close => options.map(option => (
+          <Pressable
+            key={option.value || '__empty'}
+            accessibilityRole="menuitem"
+            accessibilityState={{ selected: option.value === value }}
+            onPress={() => { close(); onChange(option.value); }}
+            className={`px-3 py-1.5 hover:bg-surface-hover ${option.value === value ? 'bg-surface-secondary' : ''}`}
+          >
+            <Text className="text-sm text-content">{option.label}</Text>
+            {option.hint ? <Text className="text-xs text-content-tertiary">{option.hint}</Text> : null}
+          </Pressable>
+        ))}
+      </Dropdown>
     </View>
   );
 }

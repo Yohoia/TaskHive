@@ -21,7 +21,7 @@ import { AssignmentModal, AssignmentSummary } from '../../components/todo/Assign
 import { ArtifactPanelToggle, ArtifactSwitcher, BuildArtifact, DocVersionSwitcher, type ArtifactKind } from '../../components/todo/BuildArtifact';
 import { BuildConversation, PastRunConversation } from '../../components/todo/BuildConversation';
 import { PhasePill } from '../../components/todo/PhasePill';
-import { BuildHistoryModal, StartBuildSheet, useCompleteTodo } from '../../components/todo/RunDialogs';
+import { BuildHistoryModal, StartBuildSheet, SwitchRunnerSheet, useCompleteTodo } from '../../components/todo/RunDialogs';
 import { TodoInfoView } from '../../components/todo/TodoInfoView';
 import { CenteredState } from '../../components/project/CenteredState';
 import { ScreenHeader } from '../../components/project/ScreenHeader';
@@ -53,6 +53,7 @@ export default function TodoDetailPage() {
   const [editing, setEditing] = useState(false);
   const [assigning, setAssigning] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [switchingRunner, setSwitchingRunner] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   // Version rewind (web entry:210333): confirm, then POST restore {toMessageId, documentId}.
@@ -268,6 +269,7 @@ export default function TodoDetailPage() {
     ...anchorBelow(event),
     title: `#${current.seqNum} ${current.title}`,
     items: [
+      ...(liveBuild && !past ? [{ label: t('todos.switch_runner'), icon: 'person' as const, onPress: () => setSwitchingRunner(true) }] : []),
       ...(completable ? [{ label: t('build.done'), icon: 'check' as const, disabled: busy, onPress: done }] : []),
       { label: t('todos.copy_link'), icon: 'copy' as const, onPress: () => void copyText(absoluteUrl(todoHref(current.id))).then(() => toast.success(t('todos.link_copied'))) },
       ...(phase !== 'done' && phase !== 'closed' ? [{ label: t('todo_panel.close'), icon: 'circleSlash' as const, disabled: busy, onPress: () => void transition('close') }] : []),
@@ -433,6 +435,7 @@ export default function TodoDetailPage() {
           onClose={() => setConfirmDelete(false)}
         />
       ) : null}
+      {switchingRunner && liveBuild && project && <SwitchRunnerSheet todo={current} build={liveBuild} teamId={project.teamId} onClose={() => setSwitchingRunner(false)} onSaved={() => { load(); loadBuild(); }} />}
       <AssignmentModal
         visible={assigning}
         onClose={() => setAssigning(false)}

@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // Real pi remote tool calls, Git, store, API and turn gates; only the model replies are scripted.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -21,6 +22,7 @@ test('question cards: park, no fabricated plan, validated atomic answers, resump
   const seen = []; const model = modelServer(seen), api = createServer((req, res) => { void handleApi(req, res); });
   try {
     const modelPort = await listen(model); const base = `http://127.0.0.1:${await listen(api)}`;
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => { const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: res.status, data: await res.json() }; };
     const data = async (...args) => { const r = await request(...args); assert.ok(r.status < 300, `${args[0]} ${JSON.stringify(r)}`); return r.data; };
     const refused = async (path, body, code, error) => { const r = await request(path, 'POST', body); assert.equal(r.status, code, JSON.stringify(r)); if (error) assert.equal(r.data.error, error); };
@@ -64,14 +66,14 @@ test('question cards: park, no fabricated plan, validated atomic answers, resump
     assert.equal(git(['rev-parse', 'HEAD']), initial); assert.equal(existsSync(join(repo, 'answer.txt')), false);
 
     // Restart rehydrates an unanswered card without fabricating a plan or auto-resuming work.
-    await closeStreams(); closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); await recoverWorkspaceDiffs();
     assert.equal((await data(`/api/documents/${other.doc.id}`)).answeredAt, undefined);
     await data(other.path, 'POST', answerBody(other)); assert.ok((await other.settled()).planDocId);
     const interrupted = await make();
     const unfinished = store.get('builds', interrupted.id);
     store.put('builds', { ...unfinished, runs: unfinished.runs.map(r => r.id === interrupted.doc.runId ? { ...r, status: 'running' } : r) });
     store.put('todos', { ...store.get('todos', interrupted.todo.id), phase: 'planning' }); store.delete('messages', interrupted.doc.runId);
-    await closeStreams(); closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); await recoverWorkspaceDiffs();
     assert.equal((await data(`/api/todos/${interrupted.todo.id}`)).phase, 'failed');
     assert.ok((await data(`/api/conversations/${interrupted.id}/messages`)).messages.some(m => m.content.includes(interrupted.doc.id)));
     await data(interrupted.path, 'POST', answerBody(interrupted)); const resumedPlan = await interrupted.settled();
@@ -99,7 +101,7 @@ test('question cards: park, no fabricated plan, validated atomic answers, resump
     const team = await data('/api/teams', 'POST', { name: 'Other team' }); const foreignThread = (await data(`/api/teams/${team.id}/chief/threads`, 'POST')).thread;
     await refused(`/api/teams/${team.id}/chief/threads/${foreignThread.id}/steps`, { questionAnswer: { docId: c.card.id, answer: answers } }, 404, 'question_not_found');
     // Repair a crash after persistence but before the assistant references its question.
-    store.delete('messages', foreign.card.runId); await closeStreams(); closeStore(); store = initializeStore(dataDir); await recoverWorkspaceDiffs();
+    store.delete('messages', foreign.card.runId); await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); await recoverWorkspaceDiffs();
     const restored = (await data(`/api/conversations/${foreign.thread.id}/messages`)).messages.find(m => m.id === foreign.card.runId); assert.ok(restored.isError); assert.ok(restored.content.includes(foreign.card.id));
     await data(foreign.path, 'POST', { questionAnswer: { docId: foreign.card.id, answer: answers } }); await foreign.settled();
     await data(`/api/teams/team-local/chief/threads/${foreign.thread.id}`, 'DELETE'); assert.equal((await request(`/api/documents/${foreign.card.id}`)).status, 404);

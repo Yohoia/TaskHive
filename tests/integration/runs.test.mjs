@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // A real chief turn end to end: the local server forks the executor, pi calls a fake
 // OpenAI-compatible endpoint, the reply streams on the conversation stream and is persisted.
 import test from 'node:test';
@@ -48,12 +49,13 @@ test('a chief turn runs on a user-configured model and streams to the conversati
   try {
     const modelPort = await listen(model);
     const base = `http://127.0.0.1:${await listen(api)}`;
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => {
       const response = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
       return { status: response.status, data: await response.json() };
     };
     const thread = (await request('/api/teams/team-local/chief/threads', 'POST')).data.thread;
-    assert.equal((await request(`/api/teams/team-local/chief/threads/${thread.id}/steps`, 'POST', { content: 'hi' })).data.error, 'No agent configured for the chief');
+    assert.equal((await request(`/api/teams/team-local/chief/threads/${thread.id}/steps`, 'POST', { content: 'hi' })).data.error, 'setup_required');
 
     await request('/api/teams/team-local/providers', 'POST', { kind: 'custom', providerId: 'fake', label: 'Fake', baseUrl: `http://127.0.0.1:${modelPort}/v1`, api: 'openai-completions', apiKey: 'sk-local-test', models: [{ id: 'fake-model', name: 'Fake model' }] });
     const agent = (await request('/api/teams/team-local/agents', 'POST', { displayName: 'Chief agent', provider: 'fake', modelId: 'fake-model' })).data;

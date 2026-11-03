@@ -7,9 +7,51 @@
 - 阶段 2–3：桌面框架、43 个自写前端路由、本地 SQLite 数据与管理接口、SSE 已完成。
 - 阶段 4：Chief 真实 pi 会话及团队工具、单 Todo 的隔离规划/确认/执行/Diff/合并、独立 AI 审核与修订、冲突自动解决、本机登记、问答卡和执行中插话已实现。
 - 阶段 5：定时触发、默认技能/MCP/密钥注入、Agent 记忆、附件、本地 Git 导入与浏览、七类删除确认卡、核心输入卡、Build 与 Chief 检查点回退、加密备份恢复、持久任务队列/共享并发/有限安全重试、Chief 任务关注/只读汇报/本地通知和 macOS arm64 本机打包已实现。每项细节与偏差见下方专题。
-- 最近完整测试（2026-11-02，Chief 配置执行接线）：`npm test` 33/33、根与 renderer 类型检查、完整构建通过。此前 Chief 关注轮的 32/32、43/43 路由路径/DOM/API 检查、桌面流程和包内关注恢复，以及更早的合并/备份恢复记录分别保留，不改写成这轮新增验收。局部章节的计数是历史套件规模。
+- 最近完整测试（2026-11-02，桌面 CLI 漏检修复）：`npm test` 50/50、根与 renderer 类型检查、完整构建、43 路由冒烟通过，见下节。此前（团队设置引导）：`npm test` 36/36、根与 renderer 类型检查、完整构建通过。新增纯函数和真实 API 设置门槛测试；桌面和包内复验见下节。局部章节的计数是历史套件规模。
 - 默认套件使用本地确定性模型，真实 pi、工具、Git、IPC、SSE、SQLite 与界面参与测试。HTTP MCP 已补专项覆盖；单独 live 验收用已保存的 DeepSeek `deepseek-flash` 和公共 DeepWiki，在开发服务与 macOS 包内成功规划并停在确认。其他厂商/模型、私有 MCP/OAuth、网关与配额异常仍未联调。
 - 2026-11-02 文档对齐后已补齐发现的 Chief 章程/压缩模型执行缺口，详见下节；这轮使用隔离本地模型，未新增真实厂商调用。43/43 仍指此前路径/DOM/API 检查，截图失败不算视觉验收通过。
+
+## 新增 Agent 运行时与模型菜单修复（2026-11-03）
+
+上一版在表单内展开运行时列表，改变了弹窗尺寸及字段位置；模型列表仍被弹窗滚动区裁切。运行时、模型和思考档位的菜单现在共用浏览器浮层，脱离表单布局但保留在弹窗的焦点范围内。下方空间不足时可以向上展开，长列表独立滚动。
+
+`npm run test:create-agent` 在旧版复现布局移动与选项裁切。新版在 1200×900 和 900×500 的视口验证弹窗及字段位置不变、五个运行时选项可触达、长模型列表可滚动并用鼠标选中末项、小窗口中模型菜单向上展开，以及 Escape 和点击外部只关闭菜单。另验证 Pi ↔ Codex 切换模型目录和 Agent 保存结果。使用隔离数据与模拟 CLI，无真实模型调用。
+
+## dsh/ZCode 桌面 CLI 漏检修复（2026-11-02，最新）
+
+先前“本机未安装”是误判：两者都安装了桌面应用，但没有 PATH 中的命令。现在系统/用户 Applications 的 dsh launcher、ZCode zcode.cjs 都纳入补查。dsh 自定义网关的 apiKeyEnv/owner .env 也接通，不再要求必须有官方 DeepSeek 登录；只传模型所需环境变量，源文件不改写。真实探测分别得到 dsh 0.2.1-rc.5 / no_limits / 57 模型、ZCode 0.17.1 / ok / 57 模型。新增两项先红后绿的回归，两项类型检查、完整构建、50/50 默认套件和新包签名检查通过。开发实例已重启，原 API 从 not_installed 变为两者就绪。更详细记录和包内复验见 `RUNTIME-CHECK-2026-11-02.md`。没有调用这两个 Runtime 的真实模型。
+
+## 外部 Runtime 缺口补齐（2026-11-02，最新）
+
+登录 shell/安装路径、认证变化刷新、Codex requires_openai_auth 校验与选中 provider 重放已修复；Agent runPresets、任务分阶段配置/更换执行者、服务商 Runtime 标签、订阅窗口和 Token runtime 身份已接通。真实 Codex 首轮发现 effective config 中未选中的 provider auth 默认值不能重放，回归测试先复现，再通过仅转发选中 provider 修复。
+
+验证：两项类型检查、完整构建、**48/48** 默认测试、**43/43** 路由检查通过。真实 Claude Code/Codex 均通过 Chief 续接/原生回退及 plan → confirm → implement → review，临时工作树准确生成 result.txt，原仓库不变。dsh/ZCode 的首轮/续接/MCP/停止/检查点仅做协议夹具。ego-browser 实际验证 CLI 模型标签/目录、订阅 25% 窗口/刷新、预设编辑保存与任务配置入口，并目视检查截图。
+
+macOS 包已重新生成，ad-hoc 签名检查和最终包内工作流冒烟通过；包内真实 Claude Code/Codex 的续接、回退及隔离任务均通过，精简 PATH 下探测仍成功。启动任务预设改成内联胶囊并新增真实鼠标命中/点击/持久化回归，完整桌面任务 UI 专项通过。详细结果记录在 [RUNTIME-CHECK-2026-11-02.md](RUNTIME-CHECK-2026-11-02.md)。未验证真实 dsh/ZCode 厂商，也未把夹具测试冒称真实 CLI 联调。
+
+## 外部 Runtime 与 Chief 切换（2026-11-02）
+
+范围：Claude Code、Codex、DeepSeek Harness（dsh）、ZCode 四个外部 Runtime，依据 [TODOS-CHIEF-RUNTIME-ANALYSIS.md](TODOS-CHIEF-RUNTIME-ANALYSIS.md) 第 10 节。
+
+- `tests/integration/runtime-switch.test.mjs`：真实 HTTP/SQLite/执行器，加一个模拟 `codex app-server`（`tests/integration/fixtures/fake-codex.mjs`）和本地确定性 Pi 模型。覆盖探测与版本、只含 Pi 的 `/models`、机器上报的外部目录、不支持的 Runtime / 未报告的模型 / 本机关闭时的 409、只改描述时不重新校验、切换 Runtime 清除 Chief 思考档位覆盖、Pi → Codex 交接（新原生 Session，带记录和"请重新查询状态"提示）、下一轮 `thread/resume` 续接、Codex → Pi 开新 Pi Session（不沿用旧的那份）、`pastRuntimeSessions` 保留旧 Session，以及 CLI 通过 MCP 桥拿到 Chief 平台工具并成功调用只读的 `providers`。
+- `tests/unit/runtime.test.mjs`：外部目录合并（按探测时间、去重、排除关闭和未登录）、RuntimePicker 可用性（未探测不等于未登录）、`useRuntimeSwitch` 的目标模型、可执行文件查找的 override 模式。
+- 真实 CLI：对本机 Claude Code 2.1.316（5 个模型，约 0.2 秒）和 Codex 0.166.0（8 个模型，约 1.3 秒）执行了探测。探测不发送模型请求。**没有**用真实 CLI 跑过对话轮次；当时 dsh/ZCode 因路径漏查误报未安装，后续已补桌面包识别并验证真实探测；当时驱动没有运行验证。
+- 43 路由冒烟：Agent 详情、Chief 设置、机器详情等改动页面均渲染且无错误；未做视觉验收。
+- 未覆盖：任务（Build）在外部 Runtime 上的执行与回退（回退规则已实现：外部或交接后新建的 Session 只回退代码，下一轮开新 Session），Claude/dsh/ZCode 驱动的原生回退。
+
+## 团队设置引导对齐（2026-11-02）
+
+根据 [ONBOARDING-SETUP-GAP.md](ONBOARDING-SETUP-GAP.md) 和 Todos v0.1.23 bundle 实现全局设置弹窗：旧路由兼容跳转、管理员首次打开、关闭/再次触发、本机自动登记、运行时两张卡、内嵌服务商/Chief/项目表单及自动绑定。进度判断区分登记完成与机器当前在线；Chief 发送要求完整设置，Build 启动只要求机器/模型。外部 CLI 尚未接入，显示无可用状态。推荐模型采用已公开的本地规则，不能称为恢复了云端推荐算法。
+
+`tests/unit/setup.test.mjs` 验证完成组合、两种操作门槛、可见步骤和返回顺序。`tests/integration/setup.test.mjs` 使用真实 HTTP/SQLite，覆盖缺机器/模型时 409、不写消息/Build、不改主题标题、模型排序/删除后的推荐、团队隔离、删除最后服务商后重新拦截，以及登记但离线仍保留 `machine_offline`。执行类回归测试现在通过真实登记/激活 API 建立前置条件，模拟重启后恢复执行器；Chief 工具套件关闭自动唤醒计时器，避免独立测试轮次相互抢占，唤醒行为仍由 followups 专项覆盖。全套 **36/36** 通过。
+
+真实 Electron 专项 `tests/e2e/smoke-setup.cjs` 使用全新临时数据，验证自动登记并跳过机器步骤、关闭后发送保留草稿且不创建主题、Chief 默认名称/模型和绑定、绑定失败后重试不重复创建、内嵌项目创建、已完成时旧引导地址跳转且不弹窗。另模拟登记成功后激活凭据失败，验证离线登记仍保留、错误可见、点击重试真正重新激活并恢复在线（预期 IPC 错误会出现在日志）；删除最后服务商后，设置提示通过新增 `provider` / `provider_delete` 团队事件实时更新，事件使用同一公开字段过滤，不下发密钥。浏览器调试模式另外验证手动登记、内嵌模型服务添加和项目创建。截图已目视核对：[运行时](screenshots/onboarding-runtime.png)、[团队](screenshots/onboarding-team.png)。测试不调用真实厂商，不修改日常项目数据。
+
+完整 Electron 任务流程通过：规划/修订/确认/执行、独立审核与冲突、问答卡、七类 Chief 确认卡、回退、Markdown/头像、队列、关注/通知、机器接单开关和移除后重新登记。共享 Checkbox 补上 RN Web 实际读取的 `aria-checked`；旧脚本改为等待开关保存与界面状态完成后再点击。43 路由首轮 42 页正常，1 页在并行重构建时抓取到空白；构建稳定后该页定向复验正常，最终各页均无 renderer console error 或 API 失败。不将这套页面冒烟等同于逐页完整视觉验收。
+
+macOS arm64 包已更新；包内实际二进制冒烟通过自动登记、资源一致性、Chief 执行/回退/确认卡、队列和关注通知的退出重启恢复。最终界面修正后再次打包并检查签名及 renderer 资源一致性。根/renderer 类型检查和完整构建通过，最终构建的设置专项 **3/3** 复核通过。
+
+本轮保留本地仓库适配，未加入托管 Git、套餐、遥测、外部 CLI 登录/探测或新的 Runtime 执行器。已有 Agent 但未绑定 Chief 时的全局完成判断仍按原版规则；团队步骤单独以 Chief 绑定为准。
 
 ## 阶段 5：Chief 章程与独立压缩模型执行接线（2026-11-02）
 

@@ -66,7 +66,7 @@ const DISPATCH_OPTIONS = {
   reusePlan: bool('Rerun with the previous build\'s plan as the first plan version, stopping at confirm.'),
   withChecklist: bool('Verification checklist. Not available in this local build.'),
   machineId: str('Pin the enrolled local machine by its id; it must be online and accept tasks.'),
-  presetId: str('Saved run configuration. Not available locally.'),
+  presetId: str('Saved run configuration id from agents. Omitted: the todo selection or agent default. Missing/deleted presets fall back to the default.'),
   reason: str('One line on why this build runs.'),
 };
 const read = (name: string, label: string, description: string, parameters: Body): RemoteToolDef => ({ name, label, description, parameters, replaySafe: true });
@@ -278,7 +278,7 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
     agents() {
       const list = agents();
       if (!list.length) return 'This team has no agents; the user adds one on the Team page.';
-      return [...list.map(agent => `- ${agent.displayName} — agentId: ${agent.id}; model: ${agent.provider && agent.modelId ? `${agent.provider}/${agent.modelId}` : 'none set'}${agent.thinkingLevel ? `; thinking: ${agent.thinkingLevel}` : ''}${agent.id === ctx.agent.id ? '; this is you' : ''}; memory entries: ${memoryCounts(teamId)[agent.id] ?? 0}${agent.description ? `; ${clip(String(agent.description).replace(/\s+/g, ' '), 200)}` : ''}`),
+      return [...list.map(agent => `- ${agent.displayName} — agentId: ${agent.id}; model: ${agent.provider && agent.modelId ? `${agent.provider}/${agent.modelId}` : 'none set'}${agent.thinkingLevel ? `; thinking: ${agent.thinkingLevel}` : ''}${agent.id === ctx.agent.id ? '; this is you' : ''}; saved run configurations: ${JSON.stringify(agent.runPresets ?? [])}; memory entries: ${memoryCounts(teamId)[agent.id] ?? 0}${agent.description ? `; ${clip(String(agent.description).replace(/\s+/g, ' '), 200)}` : ''}`),
         ...listMachines(teamId).map(machine => `Machine: ${machine.name} — machineId: ${machine.id}; ${machine.isOnline ? 'online' : 'offline'}; ${machine.buildEnabled ? 'accepting tasks' : 'builds disabled'}; running: ${machine.running}`),
         'Only this computer can run tasks locally; machineId may pin its enrolled worker.'].join('\n');
     },
@@ -329,7 +329,6 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
           if (ctx.threadId) watchTodo(teamId, ctx.threadId, todo.id, opts.reason ?? 'Dispatched in this topic', undefined, true);
           if (opts.withChecklist === true) throw new Error('verification checklists (withChecklist) are not available in this local build; run it without');
           if (opts.machineId) selectMachine(teamId, opts.machineId, todo.latestBuildId, 1, true);
-          if (opts.presetId) throw new Error('saved run configurations (presetId) are not available locally; pass agentId and thinkingLevel instead');
           if (todo.phase === 'confirm') throw new Error('its plan waits at the confirm gate; confirm_builds approves it, message_todo revises it');
           if (BUSY_TODO_PHASES.includes(todo.phase)) throw new Error(`it is already running (${todo.phase}); cancel_builds stops it`);
           const selection = agentFor(todo, opts);
@@ -484,7 +483,7 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
 
   // The run's agent (DispatchItem.agent); undefined keeps the todo's own assignment.
   function agentFor(todo: Row, opts: Body): DispatchItem['agent'] {
-    const level = opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {};
+    const level = { ...(opts.presetId ? { presetId: opts.presetId, thinkingLevel: null } : {}), ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}) };
     if (opts.agentId) {
       // An id, or the exact unique name with a leading @ / agent: dropped (llms-full.txt changelog "Name an agent").
       const wanted = String(opts.agentId).trim().replace(/^@/, '').replace(/^agent:/i, '');
@@ -494,12 +493,12 @@ export function chiefToolset(ctx: ChiefContext): { prompt: string; defs: RemoteT
       return { agentId: agent.id, ...level };
     }
     const own = todo.assignment?.build;
-    if (own?.agentId) return opts.thinkingLevel ? { agentId: own.agentId, ...level } : undefined;
+    if (own?.agentId) return opts.thinkingLevel || opts.presetId ? { ...own, ...level } : undefined;
     // An unassigned todo inherits the agent of its project's most recently updated assigned todo
     // (llms-full.txt changelog "Inherit the project's last agent on unassigned run_builds calls").
     const donor = rows('todos').filter(row => row.projectId === todo.projectId && row.assignment?.build?.agentId && store().get('agents', row.assignment.build.agentId))
       .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
-    if (donor) return { agentId: donor.assignment.build.agentId, ...(donor.assignment.build.thinkingLevel ? { thinkingLevel: donor.assignment.build.thinkingLevel } : {}), ...level };
+    if (donor) return { ...donor.assignment.build, ...level };
     throw new Error(`no agent to run it: pass agentId, e.g. {"items":[{"todoId":"${todo.id}","agentId":"…"}]}; agents: ${agentRoster()}`);
   }
 

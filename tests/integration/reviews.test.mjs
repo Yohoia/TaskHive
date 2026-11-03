@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // Independent review on real pi, a frozen detached worktree, and the existing producer sessions.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -28,6 +29,7 @@ test('AI review: read-only pinned artifact → critique → producer revision; s
   const seen = [], model = modelServer(seen), api = createServer((req, res) => { void handleApi(req, res); });
   try {
     const modelPort = await listen(model), base = `http://127.0.0.1:${await listen(api)}`;
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => {
       const response = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
       return { status: response.status, data: await response.json() };
@@ -130,7 +132,7 @@ test('AI review: read-only pinned artifact → critique → producer revision; s
     const interrupted = await step({ action: 'review', agentId: reviewer.id, note: 'slow review' });
     await until(async () => (await data(`/api/conversations/${buildId}/messages`)).activeRun?.text, 'restart reviewer output');
     const producerHead = git(planned.worktreePath, 'rev-parse', 'HEAD');
-    await closeStreams(); closeStore(); store = initializeStore(dataDir);
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base);
     const { recoverWorkspaceDiffs } = await import('../../out/server/index.js'); await recoverWorkspaceDiffs();
     assert.equal((await getTodo()).phase, 'review');
     const recovered = await getBuild();

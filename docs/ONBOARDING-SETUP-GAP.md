@@ -1,6 +1,6 @@
 # 团队设置引导：原版做法与 TaskHive 差距
 
-核查日期：2026-11-02。范围：首次使用时的团队设置流程（机器、运行时、团队、项目），以及发消息、开任务前的就绪检查。本文只做设计，不改代码。Chief 切换 Runtime 另见 [Chief Runtime 分析](TODOS-CHIEF-RUNTIME-ANALYSIS.md)。
+核查日期：2026-11-02。范围：首次使用时的团队设置流程（机器、运行时、团队、项目），以及发消息、开任务前的就绪检查。第 1–5 节保留实施前的核查与设计，第 6 节记录已落地内容。Chief 切换 Runtime 另见 [Chief Runtime 分析](TODOS-CHIEF-RUNTIME-ANALYSIS.md)。
 
 证据来自 Todos v0.1.23 前端 bundle 的静态读取，文中 `entry:行号` 指 [entry-1d22ce31….js](/Users/huangshui/Desktop/TaskHive/todos/web-beautified/entry-1d22ce31f356e5dc91ba14d759c8d326.js)。云端 `/models` 的 `recommended` 如何选出没有源码可查。
 
@@ -62,7 +62,7 @@ Pi 随执行端安装，始终存在，但不预置任何模型服务商。外�
 - 机器 CLI 版本过旧的提示（`PROVIDER_MIN_CLI_VERSION`）：本地执行端随应用发布，版本一致。
 - “No AI subscription?” 里的 OpenCode Go 链接带有原版作者的推荐码（`ref=F57MTXATGK`），不应照抄。保留 DeepSeek 链接，OpenCode Go 去掉参数或不放。
 
-## 2. TaskHive 现状与差距
+## 2. 实施前 TaskHive 现状与差距
 
 | 项目 | 原版 | TaskHive 现在 |
 | --- | --- | --- |
@@ -125,3 +125,18 @@ Pi 随执行端安装，始终存在，但不预置任何模型服务商。外�
 5. 清理旧引导页和过时文案。
 
 验证项：全新数据目录首次启动时自动弹窗；关掉弹窗后发消息被拦截且输入保留；只完成前两步时可启动任务但不能给 Chief 发消息；删除最后一个服务商后再次被拦截；本机注册失败可重试；已有数据的用户升级后不会误弹（已完成时不弹）。
+
+## 6. 实施记录（2026-11-02）
+
+已改为全局 `SetupProvider` / 640px `SetupModal`，旧 `/onboarding` 仅兼容跳转。管理员未完成时自动打开一次，允许关闭；显式设置链接、Chief 提示、发送与任务启动检查均使用同一状态。桌面端根据真实桥接状态判断本机是否可登记，符合条件时自动登记并隐藏机器步骤；失败可重试。已有机器处于离线状态仍算登记完成，离线与容量错误交给执行层处理。
+
+运行时步骤保留 External CLIs 和 Pi 两张卡片。Pi 内直接复用服务商添加表单；团队内创建 Chief 时预填本地推荐模型和本地化名称，创建后自动绑定。绑定失败保留创建结果，重试只重做绑定。项目步骤与独立新建页共用 `NewProjectForm`，支持本地仓库或先建空项目。初次设置数据读取失败可重试，提交中避免误关创建表单。
+
+共享状态规则位于 `packages/core/src/setup.ts`，renderer 的 `lib/setup.ts` 导出相同规则和非 React 调用门槛。`/models` 已增加 `recommended`，采用第 3.3 节公开的本地规则。Chief 首次发送检查完整设置，Build 启动只检查机器和模型；服务端在缺少这两项时返回 `409 setup_required`，不写入消息或 Build。错误提示提供打开设置的操作。
+
+外部 Runtime 探测、启用与模型目录仍未接入，所以 `externalRuntimeSeed` 明确返回 `null`，外部卡片显示无可用 CLI，不能点击；当前仅 Pi 可完成运行时设置。云套餐、遥测和推荐码未加入。本轮没有改写现有机器、Provider 或 Agent 数据来伪造就绪。
+
+验证覆盖见 [VALIDATION.md](VALIDATION.md)。新增纯函数/API 测试及真实 Electron 引导流程使用独立临时数据，不修改日常项目、不调用外部模型。
+
+
+2026-11-02 后续状态：外部 CLI 探测、模型目录、启用开关与引导默认配置已接通；旧章节中“外部 Runtime 尚未接入”保留为当时记录，最新范围见 `RUNTIME-CHECK-2026-11-02.md`。

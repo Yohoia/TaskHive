@@ -18,12 +18,16 @@ try {
   const probe = createServer(); const port = await listen(probe); await new Promise(ok => probe.close(ok));
   const modelPort = await listen(model); const base = `http://127.0.0.1:${port}`;
   const launch = () => {
-    child = spawn(join(app, 'MacOS/TaskHive'), [], { env: { ...process.env, TASKHIVE_USER_DATA: join(data, 'desktop'), TASKHIVE_DATA_DIR: join(data, 'data'), TASKHIVE_PORT: String(port) }, stdio: 'ignore' });
+    child = spawn(join(app, 'MacOS/TaskHive'), [], { env: { ...process.env, TASKHIVE_RUNTIME_DISCOVERY: 'override', TASKHIVE_CLAUDE_CODE_BIN: '', TASKHIVE_CODEX_BIN: '', TASKHIVE_DSH_BIN: '', TASKHIVE_ZCODE_BIN: '', TASKHIVE_USER_DATA: join(data, 'desktop'), TASKHIVE_DATA_DIR: join(data, 'data'), TASKHIVE_PORT: String(port) }, stdio: 'ignore' });
     childStopped = new Promise(ok => child.once('exit', ok));
   };
   launch();
   const call = async (path, method = 'GET', body) => { const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); const value = await res.json(); assert.ok(res.ok, `${path}: ${res.status} ${JSON.stringify(value)}`); return value; };
   await until(async () => { if (child.exitCode != null) throw new Error('Packaged app exited before startup'); try { return (await call('/api/auth/session')).esUserId; } catch { return false; } }, 'package startup');
+  await until(async () => (await call('/api/teams/team-local/machines')).some(machine => machine.isOnline), 'packaged setup auto-enrolls the desktop');
+  const discovery = await call('/api/teams/team-local/runtimes/refresh', 'POST', {});
+  assert.deepEqual(discovery.runtimes.map(row => row.runtime), ['claude-code', 'codex', 'dsh', 'zcode'], 'the shipped app includes all four runtime probes');
+  assert.ok(discovery.runtimes.every(row => row.status === 'not_installed'), 'the deterministic package smoke never launches owner CLIs');
   assert.equal((await fetch(base + '/app')).status, 200);
   await call('/api/user/me', 'PATCH', { notificationPrefs: { push: false } });
   const shipped = join(app, 'Resources/app/out/renderer');

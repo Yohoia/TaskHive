@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // Real API, pi, SQLite and Git. Model responses are deterministic; follow-up polling is manual.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -38,6 +39,7 @@ test('Chief follows tasks: durable notices, read-only wakes, filters, failures, 
   try {
     startChiefFollowups({ timers: false });
     const base = `http://127.0.0.1:${await listen(api)}`, port = await listen(model), team = '/api/teams/team-local';
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => { const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: res.status, value: await res.json() }; };
     const call = async (...args) => { const r = await request(...args); assert.ok(r.status < 300, `${args[0]}: ${JSON.stringify(r)}`); return r.value; };
     const until = async (fn, label) => { for (let i = 0; i < 600; i++) { const value = await fn(); if (value) return value; await wait(20); } assert.fail(label); };
@@ -81,7 +83,7 @@ test('Chief follows tasks: durable notices, read-only wakes, filters, failures, 
     // No configured Chief: notice and pending report survive a full store restart.
     await call(`${team}/chief`, 'PATCH', { agent: null }); const deferred = await make('Deferred task'); await start(deferred); await sweepFollowups();
     assert.equal(reports().length, 2); assert.ok(store.list('followup-events').some(e => e.todoId === deferred.id && e.status === 'pending'));
-    await closeStreams(); closeStore(); store = initializeStore(dataDir); startChiefFollowups({ timers: false });
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); startChiefFollowups({ timers: false });
     await call(`${team}/chief`, 'PATCH', { agent: { agentId: chiefAgent.id } }); await sweepFollowups(); await finishChief(); assert.equal(reports().length, 3);
     await sweepFollowups(); assert.equal(reports().length, 3);
     // Unwatch suppresses already-pending reports; same-team rewatch moves to the chosen topic.
@@ -111,7 +113,7 @@ test('Chief follows tasks: durable notices, read-only wakes, filters, failures, 
     await call(`${team}/chief`, 'PATCH', { agent: null }); const interrupted = await make('Interrupted report'); await start(interrupted); await sweepFollowups();
     const uncertain = store.list('followup-events').find(e => e.todoId === interrupted.id && e.status === 'pending');
     store.put('followup-events', { ...uncertain, status: 'claimed' }); const priorReports = reports().length;
-    await closeStreams(); closeStore(); store = initializeStore(dataDir); startChiefFollowups({ timers: false });
+    await closeStreams(); closeStore(); store = initializeStore(dataDir); await enrollTestMachine(base); startChiefFollowups({ timers: false });
     await call(`${team}/chief`, 'PATCH', { agent: { agentId: chiefAgent.id } }); await sweepFollowups(); assert.equal(reports().length, priorReports);
     assert.ok(store.get('followup-events', uncertain.id).interrupted);
     assert.ok((await call(`/api/conversations/${thread.id}/messages`)).messages.some(m => m.watchNotice && m.content.includes(interrupted.id)));

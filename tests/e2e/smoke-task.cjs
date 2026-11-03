@@ -9,9 +9,11 @@ const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { execFileSync } = require('node:child_process');
 const directory = mkdtempSync(join(tmpdir(), 'taskhive-task-e2e-'));
+mkdirSync(join(__dirname, '../../docs/screenshots'), { recursive: true });
 process.env.TASKHIVE_USER_DATA = join(directory, 'desktop');
 process.env.TASKHIVE_DATA_DIR = join(directory, 'data');
 process.env.TASKHIVE_PORT = '0';
+process.env.TASKHIVE_RUNTIME_DISCOVERY = 'override';
 const repo = join(directory, 'repo'); mkdirSync(repo);
 const git = args => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
 git(['init', '-b', 'main']); writeFileSync(join(repo, 'README.md'), '# Fixture\n'); git(['add', '.']);
@@ -65,7 +67,10 @@ app.on('browser-window-created', (_event, win) => {
       // Enroll through the real preload bridge and observe the fork's readiness/count events.
       await js("window.machineEvents=[]; window.__TDS_DESKTOP__.machine.onState(s=>window.machineEvents.push(s)); true;");
       await win.loadURL(`${base}/app/resources/machines`);
-      await click('添加这台电脑');
+      // First-run setup now registers the eligible desktop automatically. Its own UI is
+      // covered by smoke-setup; close it here before testing the machine management page.
+      await until(async () => (await request('/api/teams/team-local/machines')).some(m => m.isOnline), 'setup auto-enrolled machine');
+      await js(`document.querySelector('[role="dialog"] button[aria-label="close"]')?.click()`);
       await shows('管理这台电脑');
       const machine = (await request('/api/teams/team-local/machines'))[0];
       assert.ok(machine.isOnline);
@@ -81,7 +86,7 @@ app.on('browser-window-created', (_event, win) => {
       await click('绑定本机仓库');
       await until(async () => !!(await request('/api/projects/project-local')).localPath, 'repository saved');
       await request('/api/teams/team-local/providers', 'POST', { kind: 'custom', providerId: 'e2e', label: 'E2E fixture', baseUrl: `http://127.0.0.1:${model.address().port}/v1`, api: 'openai-completions', apiKey: 'fixture-test-key', models: [{ id: 'task-model' }] });
-      const agent = await request('/api/teams/team-local/agents', 'POST', { displayName: 'E2E coder', provider: 'e2e', modelId: 'task-model' });
+      const agent = await request('/api/teams/team-local/agents', 'POST', { displayName: 'E2E coder', provider: 'e2e', modelId: 'task-model', runPresets: [{ id: 'ui-alternate', runtime: 'pi', provider: 'e2e', modelId: 'task-model', thinkingLevel: 'off' }] });
       await request('/api/teams/team-local/agents', 'POST', { displayName: 'E2E reviewer', provider: 'e2e', modelId: 'task-model' });
       const todo = await request('/api/projects/project-local/todos', 'POST', { title: 'Milestone 2 acceptance', spec: 'Create result.txt and verify it.' });
       await request(`/api/todos/${todo.id}`, 'PATCH', { assignment: { build: { agentId: agent.id } } });
@@ -90,6 +95,14 @@ app.on('browser-window-created', (_event, win) => {
       await win.loadURL(`${base}/app/todo/${todo.id}`);
       await click('开始');
       await shows('开始任务', 'start sheet');
+      // Use a real pointer: DOM .click() would hide the old bug where a following
+      // machine row covered the run-config dropdown inside the modal.
+      await shows('pi · task-model · off');
+      const point = await js(`(() => { const b=${find('pi · task-model · off')}; const r=b.getBoundingClientRect(); const x=r.x+r.width/2,y=r.y+r.height/2; const hit=document.elementFromPoint(x,y); return {x:Math.round(x),y:Math.round(y),reachable:b===hit||b.contains(hit)}; })()`);
+      assert.ok(point.reachable, 'the saved run configuration is reachable above following controls');
+      win.webContents.sendInputEvent({ type: 'mouseDown', x: point.x, y: point.y, button: 'left', clickCount: 1 });
+      win.webContents.sendInputEvent({ type: 'mouseUp', x: point.x, y: point.y, button: 'left', clickCount: 1 });
+      await until(async () => (await todoState(todo.id)).assignment.build.presetId === 'ui-alternate', 'pointer selects the run preset');
       await click('E2E local worker');
       await click('先做规划');
       await until(async () => (await todoState(todo.id)).phase === 'confirm', 'planning done');
@@ -387,11 +400,15 @@ app.on('browser-window-created', (_event, win) => {
       await js("document.querySelector('[role=checkbox]').click()");
       await until(async () => !(await request(`/api/teams/team-local/machines/${machine.id}`)).buildEnabled, 'machine stops accepting new tasks');
       assert.equal((await js('window.__TDS_DESKTOP__.machine.getState()')).status, 'running', 'consent is distinct from online state');
+      await until(() => js(`document.querySelector('[role=checkbox]')?.getAttribute('aria-checked') === 'false' && document.querySelector('[role=checkbox]')?.getAttribute('aria-disabled') !== 'true'`), 'consent UI finished saving');
       await js("document.querySelector('[role=checkbox]').click()");
       await until(async () => (await request(`/api/teams/team-local/machines/${machine.id}`)).buildEnabled, 'machine accepts again');
       await click('移除机器'); await click('移除机器', { which: 'last' });
-      await shows('添加这台电脑'); assert.equal((await js('window.__TDS_DESKTOP__.machine.getState()')).status, 'idle');
-      await click('添加这台电脑'); await shows('管理这台电脑');
+      // Removing the last machine makes setup incomplete again. The original first-run gate
+      // opens and eligible desktops re-enroll automatically; do not race that with a manual add.
+      await until(async () => (await request('/api/teams/team-local/machines')).some(m => m.id !== machine.id && m.isOnline), 'setup re-enrolled the removed desktop');
+      await js(`document.querySelector('[role="dialog"] button[aria-label="close"]')?.click()`);
+      await shows('管理这台电脑');
       const reEnrolled = (await request('/api/teams/team-local/machines'))[0];
       assert.notEqual(reEnrolled.id, machine.id); assert.equal(reEnrolled.deviceId, machine.deviceId);
       assert.equal(readFileSync(join(repo, 'conflict.txt'), 'utf8'), 'agent\nuser\n');

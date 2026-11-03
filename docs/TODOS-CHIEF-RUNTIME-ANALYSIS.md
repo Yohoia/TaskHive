@@ -200,3 +200,33 @@ interface ConversationSession {
 - Build 有工作树和分支，规则是否直接适用尚未核对。
 
 需要验证：Pi ↔ 外部 Runtime 来回切换；第一轮在 Session 建立前失败后重试；第一轮被取消；重启后清理 `pendingSession`；跨 Session 回退；多个主题分别交接；团队没有 Pi 服务商时只用固定摘要。
+
+## 10. 实施记录（2026-11-02）
+
+接入四个外部 Runtime：Claude Code、Codex、DeepSeek Harness（`dsh`）、ZCode（`packages/core/src/runtime.ts`）。其余原版 Runtime 不列出。
+
+### 10.1 与原版一致的部分
+
+- **模型目录分开**：`/api/teams/:id/models` 只返回 Pi 服务商的模型；外部模型来自机器上报的 `runtimeUsage`，前端按原版 `externalRuntimeCatalog` 合并（按探测时间由新到旧、按 id 去重、排除本机关闭和未登录）。
+- **探测**：`src/runtime/probe.ts` 检测安装、版本、登录和模型列表；后台运行，启动、登记本机时各一次，之后每 5 分钟一次；需要读数的请求（发消息、启动任务、把 Agent 改到外部 Runtime）才等待进行中的探测。只有明确的 `signed_out` 算未登录。
+- **切换入口**：Chief 设置和 Agent 详情页的 RuntimePicker（无可用机器的置灰，区分"未登录"和"无可用机器"），选中后按 `useRuntimeSwitch` 取目标 Runtime 的第一个模型、弹确认框，再 PATCH `{runtime, provider, modelId, thinkingLevel: null}`；服务端在 Runtime 变化时同一请求里清掉 Chief 的思考档位覆盖。同一 Runtime 内换模型时，外部 Runtime 在新模型也支持时保留思考档位。创建 Agent 也可以选 Runtime；引导里创建 Chief 的默认值先取可运行的外部 Runtime。
+- **校验**：服务端只在 Runtime / provider / modelId 变化时校验；错误码为 `runtime_not_supported`、`runtime_not_installed`、`runtime_disabled`、`runtime_signed_out`、`runtime_unavailable`、`runtime_model_unavailable`。
+- **机器页**：每个 Runtime 显示状态、版本、模型数和开关；关闭后该 Runtime 不再在本机运行，也不再提供模型。
+- **执行**：`ExecutorStep.runtime` 有值就走 `src/executor/external.ts`，否则走 Pi。平台工具经 `toolBridge.ts`（本机随机端口加一次性令牌）和 `mcpBridge.ts`（stdio MCP）交给 CLI，服务端原有的权限和确认关口不变。
+
+### 10.2 本地设计（对照第 9 节）
+
+- **交接**按第 9.1、9.3 节：下一轮才交接；`pendingRuntimeSessions` 在原生 Session 建立后才转正，旧 Session 移入 `pastRuntimeSessions`。没有建立就不切换，下一轮重新交接；残留的 `pending` 会被下一轮覆盖。
+- **摘要**只实现了第 9.2 节的固定部分：最近 48,000 字符的消息原文，末尾提示"工具结果未包含、请用工具重新查询状态"。工具调用记录和 LLM 概括没有做。
+- **Session 字段**放在 thread / build 上（`runtimeSessions`、`pendingRuntimeSessions`、`pastRuntimeSessions`），没有单独的集合。现有 Pi 对话沿用旧 Session（`{conversationId}:{track}`）和旧目录。
+- **回退**：Chief 同一 Session 内用各 Runtime 的原生回退（Codex `thread/revert`，Claude `resumeSessionAt`，dsh / ZCode 复制检查点）；跨 Session 回退重新交接。任务（Build）上外部 Runtime 的 Session，或交接后新建的 Pi Session，回退时只回退代码，下一轮开新 Session；只有旧路径的 Pi 会话文件原地截断。
+
+### 10.3 后续补齐（2026-11-02）
+
+- `runConfig.ts`、`RunConfiguration.tsx` 与 API/执行端已支持最多 8 个预设、增删改/设默认、任务 plan/build 分别选择、思考档位和机器选择。换 Agent 清理旧 slot 配置，删除预设回退默认；同一个 Agent 可以规划用默认 Pi、执行用 Codex 预设。Chief `run_builds` 也可选预设。
+- `shellEnv.ts` 在桌面启动时恢复登录 shell 环境并补子进程 PATH；安装目录补齐旧 Claude、fnm 和自定义 Volta，约 20 秒检查 CLI/认证变化，约 5 分钟重探测。
+- Codex 自定义 provider 登录校验考虑 `requires_openai_auth`；线程配置只带选中的 provider，避免 `config/read` 中其他内置 provider 的不可重放 auth 默认值导致启动失败。隐藏模型不列入目录。
+- 模型服务页有外部 Runtime 标签；订阅用量显示 Claude/Codex 上报的额度窗口、重置时间、账号遮蔽及刷新；无数字的 Runtime 不伪造额度。Token 记录保留真实 runtime，dsh 未上报 Token 时不写虚假的零用量。
+- Claude Code/Codex 真实首轮、续接、回退和隔离任务均已通过；dsh/ZCode 已完成协议夹具回归，并从桌面包实际探测到版本和各 57 个模型；真实模型对话仍未验证。补查桌面 CLI 的系统/用户 Applications 路径，同时支持 dsh 自定义网关所引用的 owner .env 凭据。
+
+完整记录见 [RUNTIME-CHECK-2026-11-02.md](RUNTIME-CHECK-2026-11-02.md)。固定交接摘要仍采用第 10.2 节的有界消息记录，工具结果/LLM 概括属于更进一步的增强，没有冒称已实现。

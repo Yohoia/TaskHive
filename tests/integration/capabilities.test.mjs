@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 // Agent capability injection end to end: real pi, executor IPC, Git, SQLite and a real stdio MCP
 // server process (mcp-fixture.mjs); only the model replies are scripted.
 import test from 'node:test';
@@ -72,6 +73,7 @@ test('capabilities: granted skills, connections and secrets reach the step; noth
   const seen = []; const model = capabilityModel(seen), api = createServer((req, res) => { void handleApi(req, res); });
   try {
     const modelPort = await listen(model); const base = `http://127.0.0.1:${await listen(api)}`;
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => { const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); return { status: res.status, data: await res.json() }; };
     const data = async (...args) => { const r = await request(...args); assert.ok(r.status < 300, `${args[0]} ${JSON.stringify(r)}`); return r.data; };
     const until = async (fn, label) => { for (let i = 0; i < 500; i++) { const value = await fn(); if (value) return value; await wait(20); } assert.fail(label); };

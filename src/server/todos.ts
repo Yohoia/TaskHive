@@ -32,6 +32,8 @@ function tagIds(value: unknown, todo: { teamId: string; projectId: string }): st
 export function assertAgent(agent: any, teamId: string): void {
   if (agent == null) return;
   if (typeof agent !== 'object' || Array.isArray(agent) || typeof agent.agentId !== 'string') throw new RunError(400, 'invalid_agent');
+  if (agent.presetId != null && (typeof agent.presetId !== 'string' || !agent.presetId || agent.presetId.length > 100)) throw new RunError(400, 'invalid_run_presets');
+  if (agent.thinkingLevel != null && (typeof agent.thinkingLevel !== 'string' || agent.thinkingLevel.length > 64)) throw new RunError(400, 'invalid_agent');
   owned('agents', agent.agentId, teamId);
 }
 export function assertAssignment(assignment: unknown, teamId: string): void {

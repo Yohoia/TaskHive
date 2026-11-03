@@ -7,11 +7,13 @@ import { statfsSync } from 'node:fs';
 import { getStore } from './store';
 import { pendingJobs, queueSettings } from './taskQueue';
 import { ensureExecutorReady, executorSnapshot, RunError, subscribeExecutor } from './runs';
+import { runtimeMachineFields, refreshRuntimes, runtimeDiscoveryChanged } from './runtimes';
+import { EXTERNAL_RUNTIMES } from '../../packages/core/src/runtime';
 import type { DesktopMachineEnroll, DesktopMachineState } from '../../packages/types/src/desktop';
 import type { MachinePublic, MachineActivity } from '../../packages/types/src/machine';
 type Row = { id: string; [key: string]: any };
 type Publish = (teamId: string, type: string, doc: Row) => void;
-interface Service { dataDir: string; publish: Publish; unsubscribe: () => void }
+interface Service { dataDir: string; publish: Publish; unsubscribe: () => void; probeTimer?: ReturnType<typeof setInterval> }
 declare global { var __taskhiveMachineService: Service | undefined }
 const store = () => getStore();
 const registration = () => store().list<Row>('machines').find(row => row.deviceId === localIdentity().deviceId);
@@ -25,6 +27,7 @@ export function machineView(row: Row): MachinePublic {
   let disk: { diskTotalBytes: number | null; diskFreeBytes: number | null } = { diskTotalBytes: null, diskFreeBytes: null };
   if (online) try { const fs = statfsSync(store().dataDir); disk = { diskTotalBytes: fs.blocks * fs.bsize, diskFreeBytes: fs.bavail * fs.bsize }; } catch { /* unknown stays null */ }
   return { id: row.id, name: row.name, teamId: row.teamId, deviceId: row.deviceId, buildEnabled: row.buildEnabled, shellEnabled: false, computerUseEnabled: false,
+    ...runtimeMachineFields(row.teamId), disabledRuntimes: row.disabledRuntimes ?? [],
     maxConcurrentTasks: row.maxConcurrentTasks, cliVersion: 'TaskHive 0.1.0 / pi 1.0.0', platform: process.platform, arch: process.arch,
     hardware: { cpuModel: cpus()[0]?.model ?? null, cpuCores: cpus().length, memTotalBytes: totalmem() }, workspacesDir: join(store().dataDir, 'worktrees'),
     runner: process.versions.electron ? 'desktop' : 'cli', kind: 'byo', enrolledBy: row.enrolledBy, createdAt: row.createdAt, updatedAt: row.updatedAt, v: row.v,
@@ -41,14 +44,24 @@ function notify(row?: Row): void {
 export async function initializeMachines(publish: Publish): Promise<void> {
   const previous = globalThis.__taskhiveMachineService;
   if (previous?.dataDir === store().dataDir) { previous.publish = publish; return; }
-  previous?.unsubscribe();
+  previous?.unsubscribe(); if (previous?.probeTimer) clearInterval(previous.probeTimer);
   const dataDir = store().dataDir;
   const unsubscribe = subscribeExecutor(() => { if (globalThis.__taskhiveStore?.dataDir === dataDir) notify(); });
-  globalThis.__taskhiveMachineService = { dataDir, publish, unsubscribe };
+  // The original daemon re-probes every external runtime about every five minutes.
+  const probeTimer = setInterval(() => { if (runtimeDiscoveryChanged()) warmRuntimes(true); }, 20000); probeTimer.unref?.();
+  globalThis.__taskhiveMachineService = { dataDir, publish, unsubscribe, probeTimer };
   const current = registration();
   if (current?.activated) await ensureExecutorReady().catch(() => {}); // failure is shown as offline/error
+  // Probing launches up to four CLIs (25 s budget), so it runs in the background: requests that
+  // need a reading await runtimesReady() instead of every request waiting here.
+  warmRuntimes();
 }
-export function closeMachines(): void { globalThis.__taskhiveMachineService?.unsubscribe(); globalThis.__taskhiveMachineService = undefined; }
+// Background (re)probe for the enrolled machine; readers are told through the machine event.
+export function warmRuntimes(force = false): void {
+  const current = registration(); if (!current) return;
+  void refreshRuntimes(current.teamId, () => notify(), force).catch(() => {});
+}
+export function closeMachines(): void { const service = globalThis.__taskhiveMachineService; service?.unsubscribe(); if (service?.probeTimer) clearInterval(service.probeTimer); globalThis.__taskhiveMachineService = undefined; }
 export function listMachines(teamId: string): MachinePublic[] { return store().list<Row>('machines').filter(row => row.teamId === teamId && row.deviceId === localIdentity().deviceId).map(machineView); }
 export function getMachine(teamId: string, id: string): Row {
   const row = registration(); if (!row || row.id !== id || row.teamId !== teamId) throw new RunError(404, 'machine_not_found'); return row;
@@ -72,7 +85,7 @@ export function enrollMachine(body: Record<string, any>): DesktopMachineEnroll {
   const token = current ? store().decrypt(current.encryptedToken) : randomBytes(32).toString('hex');
   const row = current ?? store().transaction(() => store().put('machines', { id: `machine-${crypto.randomUUID()}`, teamId: body.teamId, deviceId: localIdentity().deviceId,
     name, buildEnabled: true, maxConcurrentTasks: null, activated: false, encryptedToken: store().encrypt(token), enrolledBy: 'local-user', createdAt: Date.now(), updatedAt: Date.now(), v: 1 }));
-  notify(row); return { machineId: row.id, teamId: row.teamId, token };
+  notify(row); if (!current) warmRuntimes(true); return { machineId: row.id, teamId: row.teamId, token };
 }
 export async function activateMachine(body?: Record<string, any>): Promise<void> {
   const row = registration(); if (!row) throw new RunError(404, 'machine_not_found');
@@ -90,7 +103,8 @@ export function updateMachine(teamId: string, id: string, patch: Record<string, 
   if (patch.name !== undefined) { if (typeof patch.name !== 'string' || !patch.name.trim() || patch.name.trim().length > 100) throw new RunError(400, 'invalid_machine_name'); value.name = patch.name.trim(); }
   if (patch.buildEnabled !== undefined) { if (typeof patch.buildEnabled !== 'boolean') throw new RunError(400, 'invalid_buildEnabled'); value.buildEnabled = patch.buildEnabled; }
   if (patch.maxConcurrentTasks !== undefined) { if (patch.maxConcurrentTasks !== null && (!Number.isInteger(patch.maxConcurrentTasks) || patch.maxConcurrentTasks < 1 || patch.maxConcurrentTasks > 100)) throw new RunError(400, 'invalid_concurrency'); value.maxConcurrentTasks = patch.maxConcurrentTasks; }
-  if (Object.keys(patch).some(key => !['name', 'buildEnabled', 'maxConcurrentTasks'].includes(key))) throw new RunError(400, 'unsupported_machine_setting');
+  if (patch.disabledRuntimes !== undefined) { if (!Array.isArray(patch.disabledRuntimes) || patch.disabledRuntimes.some((r: any) => !EXTERNAL_RUNTIMES.includes(r))) throw new RunError(400, 'invalid_runtime'); value.disabledRuntimes = [...new Set(patch.disabledRuntimes)]; }
+  if (Object.keys(patch).some(key => !['name', 'buildEnabled', 'maxConcurrentTasks', 'disabledRuntimes'].includes(key))) throw new RunError(400, 'unsupported_machine_setting');
   store().transaction(() => store().put('machines', value)); notify(value); return machineView(value);
 }
 export function removeMachine(teamId: string, id: string): void {

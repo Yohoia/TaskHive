@@ -3,6 +3,8 @@
 export interface MachineHardware { cpuModel: string | null; cpuCores: number; memTotalBytes: number }
 export interface MachinePerf { loadAvg: [number, number, number] | null; memAvailableBytes: number; diskTotalBytes: number | null; diskFreeBytes: number | null; sampledAt: number }
 export interface MachinePublic {
+  runtimes?: string[]; disabledRuntimes?: string[];
+  runtimeUsage?: import('../../core/src/runtime').RuntimeMachine['runtimeUsage'];
   id: string; name: string; teamId: string; deviceId: string;
   buildEnabled: boolean; shellEnabled: boolean; computerUseEnabled: boolean; maxConcurrentTasks: number | null;
   cliVersion: string; platform: string; arch: string; hardware: MachineHardware; workspacesDir: string;

@@ -9,24 +9,28 @@ import { thinkingLabel, thinkingSelectOptions, useT, type TKey } from '../../lib
 import { resolveThinkingLevel } from '../../lib/thinking';
 import { findModel, isModelRetired, isModelUnavailable, isSmallModel, modelKey, modelOption, type MachineRow, type ModelRef } from '../../lib/chief';
 import type { AgentActor, TeamModel } from '../../lib/stores';
+import { externalRuntimeOf, runtimeCatalog, runtimeIdOf, runtimeLabel, runtimeNoteKey, type RuntimeId } from '../../lib/runtimes';
+import { RuntimePicker } from '../runtime/RuntimePicker';
 
-export function runtimeLabel(t: ReturnType<typeof useT>['t'], runtime: string | null | undefined): string {
-  return !runtime || runtime === 'pi' ? t('create_agent.runtime_pi') : runtime;
-}
+export { runtimeLabel } from '../../lib/runtimes';
 
-export function ChiefAgentCard({ actor, models, thinkingLevel, levels, isAdmin, rosterReady, machines, machineId, onOpenPicker, onModelChange, onThinkingChange, onPickMachine }: {
+export function ChiefAgentCard({ actor, models, thinkingLevel, levels, isAdmin, rosterReady, machines, machineId, onOpenPicker, onRuntimeChange, onModelChange, onThinkingChange, onPickMachine }: {
   actor: AgentActor | null; models: TeamModel[] | null; thinkingLevel: string; levels: string[] | null;
   isAdmin: boolean; rosterReady: boolean; machines: MachineRow[]; machineId: string | null;
-  onOpenPicker: () => void; onModelChange: (provider: string, modelId: string) => void;
+  onOpenPicker: () => void; onRuntimeChange: (runtime: RuntimeId) => void; onModelChange: (provider: string, modelId: string) => void;
   onThinkingChange: (level: string) => void; onPickMachine: () => void;
 }) {
   const { t } = useT();
   const loading = levels === null || !rosterReady;
   const supported = levels ?? [];
-  const catalog = models ?? [];
+  // `models` is the team (pi) catalog; an external runtime lists what its CLI reported.
+  const external = externalRuntimeOf(actor);
+  const catalog = runtimeCatalog(runtimeIdOf(actor), models, machines);
   const key = actor ? modelKey(actor) : '';
   const label = findModel(catalog, actor)?.label ?? actor?.modelId ?? '—';
-  const dangling = isModelUnavailable(catalog, actor);
+  // Retired/unconfigured come from the pi catalog; an external model's availability is a machine
+  // reading, checked when a turn starts (runtime_model_unavailable).
+  const dangling = !external && isModelUnavailable(catalog, actor);
   const warning: TKey | null = dangling
     ? isModelRetired(catalog, actor) ? 'agent_modal.model_retired' : 'agent_modal.model_unconfigured'
     : isSmallModel(actor?.modelId) ? 'chief.agent_model_small' : null;
@@ -49,7 +53,12 @@ export function ChiefAgentCard({ actor, models, thinkingLevel, levels, isAdmin, 
       {actor ? (
         <ListRow className="justify-between">
           <Text className="shrink-0 text-sm font-medium text-content">{t('create_agent.runtime_label')}</Text>
-          {rosterReady ? <Text className="text-xs text-content-tertiary">{runtimeLabel(t, actor.runtime)}</Text> : placeholder}
+          {!rosterReady ? placeholder : isAdmin ? <RuntimePicker value={actor.runtime} machines={machines} onChange={onRuntimeChange} /> : <Text className="text-xs text-content-tertiary">{runtimeLabel(t, actor.runtime)}</Text>}
+        </ListRow>
+      ) : null}
+      {actor && external ? (
+        <ListRow className="items-start bg-surface-secondary">
+          <Text className="flex-1 text-[11px] leading-4 text-content-dim">{t(runtimeNoteKey(external))}</Text>
         </ListRow>
       ) : null}
       {actor ? (

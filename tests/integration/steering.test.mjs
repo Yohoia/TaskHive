@@ -1,3 +1,4 @@
+import { enrollTestMachine } from './setup-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -84,6 +85,7 @@ test('steering queues, delivers in order, retracts safely, interrupts only a com
   let stream;
   try {
     const modelPort = await listen(model); const base = `http://127.0.0.1:${await listen(api)}`;
+    await enrollTestMachine(base);
     const request = async (path, method = 'GET', body) => {
       const response = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(3000) });
       return { status: response.status, data: await response.json() };

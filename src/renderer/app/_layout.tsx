@@ -1,3 +1,4 @@
+import { SetupProvider } from '../components/setup/SetupProvider';
 // Root layout, after the original's _layout (entry module 10): providers, then the shell — the
 // drawer with the sidebar (hidden on /team/new), the route stack, the global search host, the
 // new-todo modal and the app-wide hosts (toasts, topic dialogs, action menus). A user without a
@@ -62,7 +63,7 @@ export default function RootLayout() {
   return (
     <AppProviders>
       <StatusBar style="auto" />
-      <Shell />
+      <SetupProvider><Shell /></SetupProvider>
     </AppProviders>
   );
 }

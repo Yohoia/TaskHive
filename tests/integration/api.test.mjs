@@ -24,7 +24,7 @@ test('local API preserves original contracts, persists CRUD and rejects unavaila
       assert.equal((await request('/api/teams')).data[0].plan, 'local');
       assert.equal((await request('/api/teams/team-local/members')).data[0].actor.type, 'user');
       assert.deepEqual((await request('/api/teams/team-local/providers')).data, { providers: [], presets: [] });
-      assert.deepEqual((await request('/api/teams/team-local/models')).data, { models: [] });
+      assert.deepEqual((await request('/api/teams/team-local/models')).data, { models: [], recommended: null });
       assert.deepEqual((await request('/api/teams/team-local/machines')).data, []);
       assert.deepEqual((await request('/api/teams/team-local/chief/threads')).data, { threads: [] });
       assert.equal((await request('/api/teams/team-local/chief')).data.chief.agent, null);
@@ -118,7 +118,7 @@ test('local API preserves original contracts, persists CRUD and rejects unavaila
       assert.equal((await request('/api/projects', 'POST', { teamId: 'missing', name: 'X' })).status, 404);
       assert.equal((await request('/api/projects', 'POST', { teamId: 'team-local', name: 'X' }, { headers: { origin: 'https://untrusted.example' } })).status, 403);
       assert.equal((await request(`/api/projects/${project.id}/builds`, 'POST', {})).data.error, 'invalid_todoIds');
-      assert.equal((await request(`/api/projects/${project.id}/builds`, 'POST', { todoIds: [todo.id] })).data.error, 'repository_not_bound');
+      assert.equal((await request(`/api/projects/${project.id}/builds`, 'POST', { todoIds: [todo.id] })).data.error, 'setup_required');
       assert.equal((await request('/api/schedules', 'POST', { todoId: todo.id })).data.error, 'invalid_kind');
       assert.equal((await request('/api/teams/team-local/billing/checkout', 'POST')).status, 410);
       assert.equal((await request('/api/unknown')).status, 501);
